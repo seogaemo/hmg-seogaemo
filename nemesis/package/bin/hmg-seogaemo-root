@@ -266,21 +266,10 @@ if [ "$2" = precheck ]; then
 fi
 mkdir -p "$SG_DATA_ROOT/desired" "$SG_DATA_ROOT/modules" || refuse 1 failed 'Could not prepare module operation'
 chmod 700 "$SG_DATA_ROOT" "$SG_DATA_ROOT/desired" "$SG_DATA_ROOT/modules" || refuse 1 failed 'Could not prepare module operation'
+. "$base/lib/lock.sh"
 lock=$SG_DATA_ROOT/operation.lock
-tries=0
-while ! mkdir "$lock" 2>/dev/null; do
-    if [ -f "$lock/pid" ]; then
-        holder=$(cat "$lock/pid" 2>/dev/null)
-        case "$holder" in ''|*[!0-9]*) ;; *)
-            if ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lock"; continue; fi ;;
-        esac
-    fi
-    tries=$((tries + 1))
-    [ "$tries" -lt 10 ] || { refuse 1 failed 'Module operation busy'; }
-    sleep 1
-done
-sg_write "$$" > "$lock/pid"
-trap 'rm -rf "$lock"' EXIT HUP INT TERM
+sg_lock_acquire "$lock" 10 || refuse 1 failed 'Module operation busy'
+trap 'sg_lock_release "$lock"' EXIT HUP INT TERM
 if [ "$2" = tbt-reset ]; then
     # generated diagnostics only (the module's two observation files); not a stock write, no journal or desired state
     [ "$1" = wireless-carplay-and-aa ] || refuse 2 failed 'Invalid command'

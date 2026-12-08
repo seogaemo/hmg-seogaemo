@@ -1,12 +1,14 @@
 [nemesis]
-version=1.1
+version=1.2
 id=hmg-seogaemo
 name=HMG-Seogaemo
 type=application,service
 package-version=@VERSION@
 short-desc="Built-in controls for the Gen5W head unit."
+changelog="NEMESIS 1.17 support and a LivePatch-safe app hook chain."
 os=any
 models=any
+preinstall=scripts/preinstall.sh
 postinstall=scripts/postinstall.sh
 preuninstall=scripts/preuninstall.sh
 

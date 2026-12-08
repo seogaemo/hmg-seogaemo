@@ -44,7 +44,7 @@ baseline on first touch, perform, verify, mark applied, append ledger; non-zero 
 | `sg_bind_mount <target> <payload-rel-src>` | non-persistent bind mount, recorded; reapplied by reconcile at boot |
 | `sg_service_restart <name>` | `stop`/`start` an init service (allow-listed per module in `module.properties` `services=`) |
 | `sg_service_call <service> <code>` | fixed Binder call, only if the exact `service:code` pair is listed in `service_calls=`; validates both arguments, enforces a 15-second timeout and records every attempted result in the ledger |
-| `sg_zygote_install <wrapper-rel-src> <loader-rel-src> <jar-rel-src>` | guarded transaction for `/system/bin/app_process`, its `app_process.hmg-seogaemo-stock` copy, the loader and JAR, and `enable`/`enabled`/`starts`/`disable` state; all eight paths must be in `owns_files`. Only the core hook host (`sg_core_hook_ensure`) calls it now |
+| `sg_zygote_install <wrapper-rel-src> <loader-rel-src> <jar-rel-src>` | guarded transaction for the entry slot (`/system/bin/app_process`, or `/system/bin/app_process.real` and `/system/bin/hmg-seogaemo-app_process` behind NEMESIS LivePatch), the `app_process.hmg-seogaemo-stock` copy, the loader and JAR, and `enable`/`enabled`/`starts`/`disable` state; every slot path and support path must be in `owns_files`. Only the core hook host (`sg_core_hook_ensure`) calls it now |
 | `sg_owned_dirs_prune <dir>...` | remove empty directories under `/system/etc/hmg-seogaemo` that are ancestors of this module's `owns_files` and that an earlier build left without a directory baseline; one ledger row each |
 | `sg_hook_register <jar-rel-src> <entry-class> <process>...` | register this module's hook jar with the core hook host (`$SG_DATA_ROOT/core/hook/mods/<id>/{hook.jar,entry,processes}`, ledgered as the module's files); a `hooks=1` manifest owns these three paths implicitly. Follow with `sg_core_hook_ensure`; after `sg_revert_all` call `sg_core_hook_release` |
 | `sg_dex_cache_track <system-jar> <app-package>` | track the Dalvik cache entry for an owned `/system/framework/*.jar` and the package's `app_hmg-seogaemo-wireless-dex` files; these two derived cache namespaces are the sole exception to explicit `owns_files` listing |
@@ -79,6 +79,12 @@ Directories created under `/system` for a payload file (`sg_mkdir_target`) are m
 scripts run with umask 077: hooks run as the system user inside DiPO and need to read and traverse them.
 State directories keep the private mode.
 
+The dispatcher, `svc/install-pending.sh` and `svc/reconcile.sh` share `lib/lock.sh` for the
+`operation.lock` directory. The owner line is `pid starttime` (kernel start time, field 22 of
+`/proc/<pid>/stat`), so a dead process, a reused pid or a writer that died between `mkdir` and its
+owner line is evicted after bounded retries; a release removes only the caller's own lock. A power
+loss therefore cannot leave the lock wedged against later installs, updates or uninstalls.
+
 `watch=boot,screen_on,usb_change` may declare only these fixed events. The package's single `watcher` service (never apply/revert) invokes `root/<id>.sh watch <event>` only while the module's desired state is on, under the root operation lock, and never passes arbitrary event names or arguments. `usb_change` observes physical USB vendor/product/devnum and manifest-owned interface ifindex (never link flags), dispatching on first observation each boot and subsequent signature changes. Its per-module signature, pending event and six-attempt retry reservation survive watcher restart, disable and stock pause. A new signature starts a fresh retry budget; successful dispatch alone clears pending. Poll roots are `/sys/bus/usb/devices` and `/sys/class/net` (`SG_USB_DEVICES_DIR` and `SG_SYS_NET_ROOT` in host tests). Details and retry budgets: [boot-lifecycle.md](boot-lifecycle.md).
 
 `restore=reboot` is reserved for modules whose only non-reversible effect is
@@ -105,10 +111,27 @@ bytes copied.
 Binder calls record the exact allow-listed pair, time, bounded Parcel summary,
 and outcome in this same ledger; export includes them.
 
-The zygote transaction copies the original executable to `app_process.hmg-seogaemo-stock` and
-verifies that backup before replacing `app_process`. The wrapper must always exec that stock
-path, including when its 3-start/120-second preload guard trips. A failure rolls back via the
-same full preflight and guarded restore as uninstall. `starts` is a dynamic decimal counter;
+The zygote transaction installs one host shared by the hook modules. Without NEMESIS LivePatch it
+replaces `/system/bin/app_process`; with the 1.17 wrapper in place (`#!/system/bin/sh` then a
+`# NEMESIS LivePatch` line, and `app_process.real` present) our host goes behind it, at
+`/system/bin/app_process.real` plus `/system/bin/hmg-seogaemo-app_process`, and NEMESIS's entry
+point is untouched. The `.real` hand-over is a script that execs our host; its bytes satisfy
+NEMESIS's stock check (`/system/bin/linker`, `com.android.internal.os.ZygoteInit`,
+`NO_ADDR_COMPAT_LAYOUT_FIXUP`; no `/data/`, `LD_PRELOAD` or `app_process.`), so a NEMESIS core
+update still accepts the unit. The stock binary is always kept at
+`app_process.hmg-seogaemo-stock`, and the wrapper execs it (including when the 3-start/120-second
+preload guard or LivePatch safe mode suppresses hooks). The stock copy and support files are
+synced before the entry point changes. A NEMESIS script without `.real` is a half-installed chain
+and is refused (`preinstall`, `sg_zygote_chain_ok`), never overwritten.
+
+Install order works both ways: if NEMESIS arrives after us, its watchdog keeps our applied wrapper
+as `.real`; the next apply or revert adopts that file (verified against the old `app_process`
+record's applied bytes), returns `.real` to the recorded stock bytes, drops the `app_process`
+record without writing over NEMESIS's script, appends a `zygote_adopt` ledger row, and then
+installs in the LivePatch slot. `sg_zygote_foreign` compares the effective entry point
+(`app_process` or `.real`) with `known_stock`, and treats our stock copy, host, loader and JAR as
+unrecorded evidence. A failure rolls back via the same full preflight and guarded restore as
+uninstall. `starts` is a dynamic decimal counter;
 its final value is captured in the ledger before restore. Dalvik cache entries in the two
 derived namespaces are captured before activation and again at revert, then restored to their
 original bytes or absence. `sg_revert_all` checks every owned path for drift before its first

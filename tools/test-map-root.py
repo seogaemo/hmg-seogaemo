@@ -14,6 +14,7 @@ with tempfile.TemporaryDirectory(prefix="hmg-seogaemo-map-root-") as tmp:
     for source,dest in (("nemesis/package/bin/hmg-seogaemo-root","bin/hmg-seogaemo-root"),
                         ("nemesis/package/core/hmg-seogaemo-map.sh","core/hmg-seogaemo-map.sh"),
                         ("nemesis/package/lib/common.sh","lib/common.sh"),
+                        ("nemesis/package/lib/lock.sh","lib/lock.sh"),
                         ("nemesis/package/lib/diagnostics.sh","lib/diagnostics.sh")):
         copy_shell_script(ROOT/source,base/dest)
     (base/"modules.list").write_text("")

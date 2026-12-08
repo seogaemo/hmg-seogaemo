@@ -2,7 +2,8 @@ Status: current — NEMESIS packaging facts, implemented package layout, USB/upd
 
 # NEMESIS packaging for HMG-Seogaemo
 
-Paths and line references below are relative to `tmp/`. Describes NEMESIS 1.16.4 source/docs.
+Paths and line references below are relative to `tmp/hmg_nemesis/`. Describes NEMESIS 1.17.3; 1.16.4 behavior
+that still matters (no LivePatch, no queue) is kept where noted. Diff anchor: `da77eef` (1.16.4) to `v1.17.3`.
 
 ## Verified facts
 
@@ -10,7 +11,9 @@ Paths and line references below are relative to `tmp/`. Describes NEMESIS 1.16.4
 
 A package is a zip with `NEMESIS.data` at its root; NEMESIS unpacks it under `/data/nemesis/apps/<id>/` and records packages/services in `/data/nemesis/*.db`. The USB stick has a *different* root `NEMESIS.data` that points to `packages/<id>.zip`. `hmg_nemesis/04-Packages.md:9-19,196-214`; `hmg_nemesis/Sources/native/pkg.c:258-263`.
 
-The zip descriptor's `[nemesis]` requires `id` (up to 64 characters; letters/digits/`.`/`_`/`-`, no leading `.`/`-` or `..`). Recommended fields: `version=1.1` (descriptor version, not app version), `name` (defaults to id), `type` (comma list; legacy `types` fallback), dotted-numeric `package-version`, and `short-desc` (at most 64 characters). Optional: `detailed-desc` (at most 256), `depends`, `os`, `models`, and the four hook paths. Missing descriptor version means 1.0; missing `os`/`models` means `any`. `hmg_nemesis/04-Packages.md:27-48`; `hmg_nemesis/Sources/native/meta.c:214-264`.
+The zip descriptor's `[nemesis]` requires `id` (up to 64 characters; letters/digits/`.`/`_`/`-`, no leading `.`/`-` or `..`). Fields: `version` (descriptor format; this package uses `1.2`; `1.3` is needed only for a LivePatch fingerprint pack, and a dotted value newer than the release reads makes the package incompatible), `name` (defaults to id), `type` (comma list; legacy `types` fallback), dotted-numeric `package-version`, `short-desc` (≤64 characters), `detailed-desc` (≤256), `changelog` (one line, ≤64; older NEMESIS ignores it), `favicon` (1.2+, relative in-package PNG/JPEG ≤256 KiB), `depends`, `os`/`models` (≤1024 characters each), the four hook paths, and `livepatch-first`. Missing descriptor version means 1.0; missing `os`/`models` means `any`. Lengths count UTF-8 characters, not bytes. `05-Packages.md:29-63`; `NEMESIS Source/native/meta.c:214-280,361-370`.
+
+`preinstall` runs in the staging directory before the copy and before LivePatch ports the package (1.17.2); `postinstall` after copy/APK install/service registration; `preuninstall` after service stop (and before LivePatch re-ports the other packages); `postuninstall` from a copy so it survives tree deletion. In the 1.17 queue the hook's parent process is the `nemesis install --update` / `nemesis uninstall` process the queue worker `exec`s, so the staged-update check on `$PPID/cmdline` still distinguishes an update from removal. `05-Packages.md:91-118`; `NEMESIS Source/native/pkg.c:620-650`; `queue.c:441-471`.
 
 `depends` accepts `id`, `id@any`, `id@1.2`, `id@>=1.2`, `id@<=1.2`, `id@1.2-1.5`; prefix `!` excludes that id/version. `1.2` equals `1.2.0`. Self-dependency or both need/exclude is invalid. Missing dependencies and conflicts stop install (22/23); an update that breaks a dependent stops (21), and uninstall of a needed package stops (4). `os` and `models` accept comma-separated `*`/`?` globs. OS match gives `full`; OS miss plus model match gives `partial`; both miss gives `incompatible` (20 unless `--accept-risk`). `hmg_nemesis/04-Packages.md:50-82`; `hmg_nemesis/Sources/native/meta.c:57-103,192-211,294-309`.
 
@@ -40,7 +43,16 @@ Store: submit the **package zip** through xwtk.Portal with an HTTPS repository U
 
 HMG-API's `tools/mkinstallers.sh` builds `hmgapi-<v>-nemesis-package.zip` directly from descriptor/scripts/bin/payload, then `hmgapi-<v>-nemesis.zip` as a USB wrapper containing root descriptor and `packages/hmgapi.zip`; it also makes separate adb/combined USB distributions. Its `preuninstall` detects a staged update and skips removing the live HMG-API installation, while real uninstall restores it. NEMESIS updates stop services, run old uninstall hooks/APK removal, remove old tree, then install the new tree; a failed removal keeps the old package unless forced. `HMG-API/tools/mkinstallers.sh:1-13,42-66,68-90`; `HMG-API/install/nemesis/scripts/preuninstall.sh:1-22`; `hmg_nemesis/Sources/native/pkg.c:851-890`.
 
-Target **NEMESIS 1.16.4 or newer** for the current path validation and service fixes; descriptor 1.1 debuted in 1.16, dependency/conflict behavior improved in 1.16.3. Known field issues: a stale watchdog pidfile may prevent daemon startup; `/system` remount should use `nemesis remount rw|ro` (toolbox remount fails); the unit lacks `tail`; shell scripts need KitKat toolbox-compatible commands. `hmg_nemesis/README.md:82-115`; `HMG-API/CLAUDE.md:50-58`; `hmg_nemesis/04-Packages.md:182`.
+Target **NEMESIS 1.17.3** for LivePatch coexistence and the install queue; 1.16.4 still installs and runs this package without LivePatch. Descriptor 1.2 is understood by 1.16.x (it ignores the new fields). Known field issues: toolbox `mount -o remount,rw /system` fails even as uid 0, so use `nemesis remount rw|ro`; 1.17.1+ adds `--bypass-livepatch` for the real directories under LivePatch's read-only farms, 1.16.x rejects the flag and the runtime falls back to plain `rw`; the unit lacks `tail`; shell scripts need KitKat toolbox-compatible commands. `README.md` (changelog 1.16.9-1.17.3); `09-LivePatch.md:34-89`; `04-Install-and-Uninstall.md:35-45`.
+
+### NEMESIS 1.17: LivePatch, app_process, queue
+
+- **LivePatch.** `[patch.N]` (exec/dex), `[file.N]` (replace/add) and `[prop.N]` (boot property) sections change stock files through `/data` mounts; stock stays byte-exact, uninstall unmounts, safe mode boots stock after boot loops, and chains of packages on one target are re-ported. `09-LivePatch.md:1-40,92-140`.
+- **`/system` writes from 1.2+ hooks.** A package below descriptor 1.2 gets LivePatch's read-only farms stepped aside by a plain `nemesis remount rw` (`NEMESIS_LEGACY_HOOK`); from 1.2 a hook must pass `--bypass-livepatch` (or give the file to LivePatch). `nemesis remount ro`/hook end rebuilds the farms. `09-LivePatch.md:370-390`; `NEMESIS Source/native/usb.c:34-52`; `pkg.c:620-640`.
+- **app_process.** LivePatch 1.17 installs `/system/bin/app_process` = a small script (first line `#!/system/bin/sh`, second `# NEMESIS LivePatch...`) that runs `boot-apply` on the first zygote pass and execs `/system/bin/app_process.real` (the stock binary). `.real` is written to storage before the script; the wrapper is installed only over a stock entry or a chain whose `.real` is stock, and never over two modified files. NEMESIS 1.17.1+ refuses to install/update on a unit whose effective entry (`.real` when its wrapper is present) is not the stock AOSP binary: it requires `/system/bin/linker`, `com.android.internal.os.ZygoteInit`, `NO_ADDR_COMPAT_LAYOUT_FIXUP`, and forbids `app_process.`, `LD_PRELOAD`, `/data/`, HMG-API/Leafia/Xposed strings (HMG-API has an explicit version exemption). 1.17.1 dropped the earlier generic chain walk; another tool chains by putting its wrapper at `.real`. `04-Install-and-Uninstall.md:35-45`; `09-LivePatch.md:462-470`; `NEMESIS Source/boot/compat.sh:66-110`; `livepatch.c:1194-1256`.
+- **Queue and reboot.** Installs, updates and uninstalls run one at a time from `/data/nemesis/queue`; work runs in `nemesis install|uninstall` children. A `reboot` from a hook with `NEMESIS_JOB` set is held until the queue is empty and returns 0; otherwise it reboots at once. A job cut off by power loss or restart is Interrupted and can be resumed or deleted. `05-Packages.md:130-160`; `queue.c:219-245,441-471`. Hooks must not assume an immediate reboot or service start.
+- **Property edits.** `[prop.N]` sets at boot and restores stock when the package is gone, but it is package-scoped: it cannot express a per-module toggle whose restore must keep the package installed, and it loses per-module baseline/drift/conflict records. Our properties stay on `sg_prop_set`.
+- **`livepatch-first`.** Only meaningful for a package that hands `[file.N]` outputs to LivePatch; this package has no LivePatch sections and manages its own files, so the key is omitted.
 
 ### USB reinstall and update route
 
@@ -52,11 +64,16 @@ Target **NEMESIS 1.16.4 or newer** for the current path validation and service f
 
 `make package` builds `hmg-seogaemo-<v>-nemesis-package.zip`,
 `hmg-seogaemo-<v>-nemesis-usb.zip`, `hmg-seogaemo-<v>-ota.zip`, and an APK asset. A signed release also has a manifest, signature, and `SHA256SUMS`. The USB archive contains root
-`NEMESIS.data` and `packages/hmg-seogaemo.zip`. The inner descriptor is 1.1,
+`NEMESIS.data` and `packages/hmg-seogaemo.zip`. The inner descriptor is 1.2,
 `id=hmg-seogaemo`, `name=HMG-Seogaemo`, `type=application,service`, `os=any`,
-`models=any` (as NEMESIS's own packages), a root shell app entry, and a root one-shot service.
-`postinstall.sh` refuses anything but API 19 before installing the APK; firmware
-support is decided per module by the car map. The package includes module scripts, metadata, the shared mutation API,
+`models=any` (as NEMESIS's own packages), a one-line `changelog` (no `favicon`: the tracked
+launcher icon is XML and the README images are screenshots, not icons), a `preinstall` that
+refuses a half-installed NEMESIS LivePatch chain, a root shell app entry, and a root one-shot
+service. `postinstall.sh` refuses anything but API 19 before installing the APK; firmware
+support is decided per module by the car map. The core hook host sits at
+`app_process.real` behind NEMESIS's LivePatch script, with its ELF at
+`/system/bin/hmg-seogaemo-app_process`, or replaces `app_process` when LivePatch is absent.
+The shared operation lock records `pid starttime` and evicts dead/reused/blank owners. The package includes module scripts, metadata, the shared mutation API,
 and boot reconciliation. A real uninstall removes the APK; an update
 with a valid staged HMG-Seogaemo descriptor retains it and its app data.
 When Android is down, postinstall leaves the APK in the package and Manager
@@ -67,7 +84,8 @@ Launch installs it once Android is up. The Android-down path is untested on a ca
 - Build is top-level `make package` (see AGENTS.md); mirrors HMG-API's assembly (`HMG-API/tools/mkinstallers.sh:42-58`); validate with `nemesis pkg-info` before car tests.
 - `[app.0] kind=sh,path=bin/open.sh,uid=root` without `package`/`component` preserves app data across NEMESIS package updates (a `kind=apk` entry makes NEMESIS `pm uninstall` the app); follows HMG-API's open/install pattern (`HMG-API/install/nemesis/README.md:37-43`).
 - `postinstall`: `umask 077`; copy the APK to a package-owned location readable by PackageManager; install/update when Android is up with the boot-property workaround; save live-file snapshots first. Android-down installs: bounded background install after `sys.boot_completed=1` (HMG-API's pending installer, `install/common/app-pending.sh:1-34`), Launch can reinstall (`install/common/app-open.sh:15-35`).
-- `preuninstall`: distinguish staged update from real removal; on real removal restore exact snapshots, uninstall the APK, delete backups only after successful restoration (`install/nemesis/scripts/preuninstall.sh:1-22`; `adb-tcp/scripts/preun.sh:5-13`). `/system` edits need stock checks and `nemesis remount`.
+- `preuninstall`: distinguish staged update from real removal (parent argv is the queue's `nemesis install|uninstall`); on real removal restore exact snapshots, uninstall the APK, delete backups only after successful restoration (`install/nemesis/scripts/preuninstall.sh:1-22`; `adb-tcp/scripts/preun.sh:5-13`). `/system` edits need stock checks and `nemesis remount`; 1.17 farms need `--bypass-livepatch` (plain `rw` fallback for 1.16.x).
+- Write the stock copy and support files, `sync`, then change the entry point. Behind LivePatch the hand-over `.real` must keep NEMESIS's stock-check strings and avoid its forbidden ones so a NEMESIS core update still installs.
 - A `[service.0]` long-running helper only for genuine long-running work; toggles call `nemesis root -c` on demand.
 
 ## Extraction modes and execution audit
