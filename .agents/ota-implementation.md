@@ -2,7 +2,7 @@ Status: current — implemented OTA behavior, decisions, research evidence and o
 
 # OTA update
 
-Target: NEMESIS 1.16.4+ and HMG-Seogaemo on Android 4.4.2; HMG-API absent. Citations under `tmp/` are
+Target: NEMESIS 1.17.3 (1.16.4 still supported without LivePatch) and HMG-Seogaemo on Android 4.4.2; HMG-API absent. Citations under `tmp/` are
 `tmp/hmg_nemesis/...` unless noted. "Direct OTA" still uses the NEMESIS root command channel for privilege; it bypasses
 only the NEMESIS package installer.
 
@@ -29,7 +29,7 @@ only the NEMESIS package installer.
   and the root `installed-version` file derive from it. A beta adds `PRERELEASE` (`beta.N`): only `versionName`,
   the tag and the package's `PRERELEASE` file carry `-beta.N`; it publishes as a GitHub prerelease, which
   `/releases/latest` never returns. The updater treats an installed `X.Y.Z-beta.N` (APK `versionName`, or
-  `core/update.sh` from the USB package's `PRERELEASE` while no OTA build is current) as older than `X.Y.Z`. `NEMESIS.data` descriptor `version=1.1` is separate. About reads
+  `core/update.sh` from the USB package's `PRERELEASE` while no OTA build is current) as older than `X.Y.Z`. `NEMESIS.data` descriptor `version=1.2` is separate. About reads
   `PackageInfo.versionName` at runtime.
 - Branches: finals are tagged only on `main`, betas only on the long-lived `beta`; `release.yml` fails a tag whose
   commit is not contained in `origin/main` (final) or `origin/beta` (beta). `PRERELEASE` exists only on `beta`; CI on
@@ -91,6 +91,8 @@ only the NEMESIS package installer.
   its own updater is separate (`UpdateService.java:49-85`). A stale descriptor makes My Packages stale. The Store needs a
   separately submitted package (`07-Submit-a-Package.md:11-56`).
 - NEMESIS "Use built-in modem for network services" is gated in Manager's `Portal.java:101-133`; it grants our app no route.
+- 1.17 runs installs/uninstalls from one queue (`nemesis install|uninstall` children); hooks may run with Android up or down, and a hook `reboot` is deferred until the queue is empty. Our update hook does not reboot; it records pending-restart and the app/Manager restarts later. The staged-update check still sees `install` in the parent argv because the queue `exec`s the install process (`queue.c:441-471`).
+- With NEMESIS LivePatch present the core hook host is at `app_process.real`; the OTA payload's `bin/hmg-seogaemo-root` and `lib/lock.sh` ship together, so an older selected payload never runs with a missing lock library.
   HMG-API's `updates` option affects the OEM OTAClient, not our releases (`tmp/HMG-API/CLAUDE.md:68`).
 - GitHub [latest-release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) returns the newest
   non-draft/non-prerelease by `created_at`, not highest version; public reads need no token; asset API gives `200` or `302`;

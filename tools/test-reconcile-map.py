@@ -21,9 +21,10 @@ def script(path, body):
 def reconcile_fixture(folder):
     base, state, fake = folder / "package", folder / "state", folder / "fake"
     for path in (base / "svc", base / "bin", base / "hookpoints.required",
-                 state / "desired", fake):
+                 base / "lib", state / "desired", fake):
         path.mkdir(parents=True)
     copy_shell_script(ROOT / "nemesis/package/svc/reconcile.sh", base / "svc/reconcile.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     # mksh has a sleep builtin, which precedes PATH. Override only the private
     # fixture copy so its retry clock remains controlled by the fake executable.
     fixture = base / "svc/reconcile.sh"

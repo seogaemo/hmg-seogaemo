@@ -271,8 +271,8 @@ public final class CpTurnsTest {
         }
         check("match kinds: exact, band, angle, semantic, blank",
                 "exact".equals(CpTurns.matchKind(2, 0, 0, 90, 1)) && "semantic".equals(CpTurns.matchKind(2, 0, 0, 0, 1)) && "band".equals(CpTurns.matchKind(2, 0, 0, 75, 1))
-                        && "angle".equals(CpTurns.matchKind(8, 0, 0, -75, 1)) && "semantic".equals(CpTurns.matchKind(13, 0, 0, 0, 1))
-                        && "blank".equals(CpTurns.matchKind(8, 0, 0, 0, 1)));
+                        && "exact".equals(CpTurns.matchKind(8, 0, 0, -75, 1)) && "semantic".equals(CpTurns.matchKind(13, 0, 0, 0, 1))
+                        && "exact".equals(CpTurns.matchKind(8, 0, 0, 0, 1)));
         boolean sawBlank = false, sawLane = false;
         for (String o : Dipo.observed) {
             if (o.startsWith("icon type=2 junction=0 side=0 exit~0 => icon=67 kind=semantic exit=0")) sawBlank = true;
@@ -298,8 +298,8 @@ public final class CpTurnsTest {
                 CpTurns.fallbackIcon(13, 0, 0, 0) == 71 && CpTurns.fallbackIcon(14, 0, 0, 0) == 66 && CpTurns.fallbackIcon(6, 0, 1, 0) == 96
                         && CpTurns.fallbackIcon(6, 1, 1, 0) == 97 && CpTurns.fallbackIcon(12, 1, 0, 0) == 112 && CpTurns.fallbackIcon(15, 0, 1, 0) == 176
                         && CpTurns.fallbackIcon(4, 0, 0, 0) == 72 && CpTurns.fallbackIcon(4, 1, 0, 0) == 73);
-        check("left/right turn without an angle: the type's arrow (70/67); off-ramp, unknown type, start route -> 8 (no icon)",
-                CpTurns.fallbackIcon(1, 0, 0, 0) == 70 && CpTurns.fallbackIcon(2, 0, 0, 0) == 67 && CpTurns.fallbackIcon(8, 0, 0, 0) == CpTurns.NO_ICON
+        check("left/right turn without an angle: the type's arrow (70/67); off-ramp takes the traffic side; unknown/start route -> 8 (no icon)",
+                CpTurns.fallbackIcon(1, 0, 0, 0) == 70 && CpTurns.fallbackIcon(2, 0, 0, 0) == 67 && CpTurns.fallbackIcon(8, 0, 0, 0) == 81 && CpTurns.fallbackIcon(8, 1, 0, 0) == 82
                         && CpTurns.fallbackIcon(99, 0, 0, 0) == CpTurns.NO_ICON && CpTurns.fallbackIcon(11, 0, 0, 0) == CpTurns.NO_ICON);
         check("turns ahead for sharp/slight types: 47 -> 69, 48 -> 68, 49 -> 71, 50 -> 66",
                 CpTurns.aheadIcon(47, 0, 0, 0) == 69 && CpTurns.aheadIcon(48, 0, 0, 0) == 68 && CpTurns.aheadIcon(49, 0, 0, 0) == 71
@@ -411,6 +411,48 @@ public final class CpTurnsTest {
         pm.read(0, 1, maneuver(0, LEFT, 0, 0, -45, "Oak Ave", 90));
         pm.read(0, 1, msg(0, U16, i(1), 1, U16, i(0), 11, U8, i(0)));
         check("an update carrying angle 0 sets it", pm.hasExit && pm.exit == 0);
+
+        // A route update before the current maneuver's details waits; the details send the turn.
+        Cluster wc = new Cluster();
+        CpTurns wt = new CpTurns(new android.content.Context(), wc, null);
+        wt.routeGuidance(msg(0, U16, i(1), 1, ENUM, i(1), 11, STR, s("0.2"), 12, ENUM, i(MILES), 13, U16, i(9)));
+        check("a route update without the current maneuver's details sends no turn", wc.calls.toString().indexOf("tbt ") < 0);
+        wt.maneuver(maneuver(9, RIGHT, 0, 0, 90, "Late Rd", 300));
+        check("the maneuver's late details send the waiting turn", wc.calls.toString().contains("tbt 67 0 0.0 0.2 0 0 2 0 0"));
+        // a reset forgets the wait and what is shown
+        wc.calls.clear();
+        wt.reset();
+        wt.routeGuidance(msg(0, U16, i(1), 1, ENUM, i(1), 11, STR, s("0.2"), 12, ENUM, i(MILES), 13, U16, i(10)));
+        wt.reset();
+        wt.maneuver(maneuver(10, RIGHT, 0, 0, 90, "Gone Rd", 300));
+        check("reset clears the waiting maneuver", wc.calls.toString().indexOf("tbt ") < 0);
+
+        // a new current maneuver with no icon clears the previous turn once
+        Cluster sc = new Cluster();
+        CpTurns st = new CpTurns(new android.content.Context(), sc, null);
+        st.maneuver(maneuver(0, RIGHT, 0, 0, 90, "First Rd", 300));
+        st.routeGuidance(msg(0, U16, i(1), 1, ENUM, i(1), 11, STR, s("0.2"), 12, ENUM, i(MILES), 13, U16, i(0)));
+        sc.calls.clear();
+        st.maneuver(msg(0, U16, i(1), 5, U32, i(300), 1, U16, i(1), 3, ENUM, i(19), 9, ENUM, i(0)));
+        st.routeGuidance(msg(0, U16, i(1), 1, ENUM, i(1), 11, STR, s("0.2"), 12, ENUM, i(MILES), 13, U16, i(1)));
+        check("a maneuver with no icon clears the previous turn and HUD once",
+                sc.calls.toString().contains("tbt 0 0 0.0 0.0 -1 0 0 0 -1") && sc.calls.toString().contains("hud f2"));
+
+        // side streets: a right turn at an intersection with the iPhone's junction roads
+        check("side streets at a right turn include ahead and right", (CpJunctions.sideStreets(2, 0, true, 90, new int[]{0, -90}) & 0x11) == 0x11);
+        check("side streets need an intersection and a present exit", CpJunctions.sideStreets(2, 1, true, 90, new int[]{0}) == 0
+                && CpJunctions.sideStreets(2, 0, false, 90, new int[]{0}) == 0);
+        check("side streets reject an angle out of range", CpJunctions.sideStreets(2, 0, true, 90, new int[]{0, 200}) == 0);
+        check("side-street road bits: ahead 1, right 0x10, left in LHT", CpJunctions.roadBit(0) == 1 && CpJunctions.roadBit(90) == 0x10 && CpJunctions.roadBit(-90) > 0x10);
+
+        // roundabout exit angle 0 is the straight-on exit; an off ramp with no side takes the traffic side
+        CpTurns.Maneuver round = new CpTurns.Maneuver(0, 1, msg(0, U16, i(1), 1, U16, i(0), 3, ENUM, i(2), 9, ENUM, i(1), 11, U8, i(0)));
+        int[] r0 = CpGuidance.stock(round);
+        check("roundabout exit 0 is straight on", r0 != null && r0[0] == 32 && r0[1] == 0);
+        CpTurns.Maneuver ramp = new CpTurns.Maneuver(0, 1, maneuver(0, 8, 0, 0, 0, "Exit", 300));
+        int[] e0 = CpGuidance.stock(ramp);
+        check("off ramp with no side takes the traffic side", e0 != null && e0[0] == 17 && e0[1] == 90
+                && CpTurns.icon(8, 0, 0, 0, 1) == 81 && CpTurns.icon(8, 1, 0, 0, 1) == 82);
 
         System.exit(fail);
     }

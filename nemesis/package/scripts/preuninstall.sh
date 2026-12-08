@@ -1,11 +1,14 @@
 #!/system/bin/sh
 umask 077
-# NEMESIS stages the new package before invoking the old hook on update.
-caller=$(cat "/proc/$PPID/cmdline" 2>/dev/null)
+# NEMESIS stages the new package before invoking the old hook on update. In the 1.17
+# install queue the hook's parent is the `nemesis install --update` process itself.
+proc=${SG_PROC_ROOT:-/proc}
+stage=${SG_NEMESIS_STAGE:-/data/local/tmp/nemesis/stage}/hmg-seogaemo
+caller=$(cat "$proc/$PPID/cmdline" 2>/dev/null)
 case "$caller" in
     *uninstall*) ;;
     *install*)
-        if grep -Fxq 'id=hmg-seogaemo' /data/local/tmp/nemesis/stage/hmg-seogaemo/NEMESIS.data 2>/dev/null; then
+        if grep -Fxq 'id=hmg-seogaemo' "$stage/NEMESIS.data" 2>/dev/null; then
             echo 'HMG-Seogaemo update: retaining APK and app data'
             exit 0
         fi ;;

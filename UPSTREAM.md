@@ -94,6 +94,14 @@ The six additions have exact-stock host evidence in the bundled sidecar and
 still need on-car reflection. No module requirement changes here. Source paths,
 smali cross-checks and Parcelable copying notes: [.agents/car-mapping.md](.agents/car-mapping.md).
 
+## CarPlay telephony key ID (2026-11-10)
+
+`dipo.carplay.telephony` is our own stable ID, independently derived from the same
+read-only NEEV KOR dump (not from HMG-API): `com.daudio.app.dipo.telechips.CarPlayService.onTelephony(com.daudio.app.dipo.telechips.CarPlayTelephony, boolean): com.daudio.app.dipo.telechips.CarPlayReturn`
+in `/system/app/HKMC_DiPO.odex`, MD5 `3b26cdcbf3c43f75623311f2bdfc3471`. Exact-stock host
+evidence is in the bundled sidecar; on-car reflection is pending. It is optional for
+`wireless-carplay-and-aa` and changes no module requirement.
+
 ## Phone Projection menu on Korea
 
 HMG-API changes the Phone Projection menu only for US/Canada (`Wireless` hook on `btsettings.projection_helper.open_wireless_page`).
@@ -158,9 +166,29 @@ Bridge hook ourselves; no upstream source was copied. See
 
 The same two recipes carry a second local change: the lane byte of next-turn event 34 (upstream 1, or 2 when any direction is recommended) is the mask of recommended arrow slots, and shape 9 (U-turn right) gets the U-turn arrow. The in-place edits and the extra tail code are written from our own analysis of the segment in `modules/wireless-carplay-and-aa/payload/recipes/aa-lane-routes.s`, applied with `apply-aa-lane-routes.py`; test `test/aalanes`. The third-party package `HMG_Leafia_Plus_Wireless_CarPlay_AA-v1.0.5.NEEV.KOR.03-r8.2` was only compared (its library patch matches this segment plus a raw NavigationState hex dump; its lane colours are made in Java); nothing was copied. The Java side (`AaTurns`, `dipo/CpLaneFrame`) is our own. The `AaTurns` heartbeat, guide-lost watchdog and `AATRACE` developer trace are written from the behaviour described in our analysis of the same package (a 5 s heartbeat, a 60 s "guide lost" end, flip counting); no code was copied, the 120 s watchdog value and the structure are our own, and r8.2's split/flip arbitration is deliberately not ported (see the doc). Re-apply with the script when taking new upstream recipe changes.
 
+## Android Auto turn and connection fixes (Open-HMG and Danpung)
+
+The Android Auto turn manager and its stock-format policy were reviewed against Open-HMG `hmgapi-wireless-cp-aa` 2.2.0 (`bc849a2`, also the source of the popup and identity work we did not need here) and Danpung 0.9.5-r5 (reference only). Translated behaviour, with our own code and tests:
+
+- `AaTurns`: roundabout exits keep the entry's icon and direction (never type 64), the car's clockwise roundabout icons (192-203) for left-hand traffic and type 33 near the exit; unknown events and fork-with-no-side no longer leave the spinner/last icon; turn-ahead icons cover ramps, roundabouts, ferries and destinations; a reroute shows "Recalculating..." (type 10) only after one second and until the new route's first turn. `test/cpturns`.
+- `AaTbtSupport`: the AA library's MD5 gates the native recipe and its Java callbacks, so an unknown stock build keeps the car's own navigation (`Open-HMG` AaTbtSupport).
+- `AaTurns` HUD truncation refuses to split a UTF-16 surrogate pair (our own fix; the recipe's UTF-8 helper above is unchanged).
+- `AaReconnect`: the phone of the last wireless session is remembered in the module's generated runtime directory and asked back when the car's hotspot returns (`WIFI_AP_STATE_CHANGED`, or a service start with the AP already up after a quick boot), from Open-HMG 3.0 Park.java's hotspot-return rule; the park/shutdown car-event half is not used because our runtime has no car-event channel.
+
+Danpung's Car Control (climate/seat) is not adopted: it lives in a Smali patch of HKMC_GPM that registers a `VendorExtensionBase` and asks Android Auto protocol 6.1, while our memory recipe asks 1.6; adopting it needs its own native version-request patch and a GPM-side extension class, deferred as a separate change. Danpung's DPI/buffer/version settings likewise need its GPM video/receiver patches. Its UTF-8 prefix, AA raw tap and native health service are diagnostics or use services our architecture does not have.
+
 Lane colours (`CpLaneFrame`, CarPlay and Android Auto): the third-party r8.2 package's rule (route arrow blue on every recommended lane) was examined from reading only (reference only, not executed, nothing copied) and not adopted; the owner decision is to draw what the phone sends, so only CarPlay status 2 is blue and Android Auto never is. Our implementation and tests are independent.
 
 CarPlay stock-format turns (`CpGuidance.stock`): the U-turn angle check (at least 158 degrees when an angle is given) and reading a plain left/right inside a roundabout as the roundabout exit are behaviour-only, from reading the same third-party r8.2 package (reference only, not executed, nothing copied; our own code and tests). Its icon tables, raw-angle directions and keep/highway shapes were not adopted (see [.agents/cluster-ar-view.md](.agents/cluster-ar-view.md)).
+
+## CarPlay turn and lane fixes (Open-HMG 3.0 and Naver Map)
+
+`CpTurns`/`CpGuidance`/`CpJunctions` were reviewed against Open-HMG `release/3.0` (`fb6b3dc`, commits `e577ac8`, `49a82c4`, `5213d02`, `edb7a63`, `4968a12`, `99b1903`). Translated, with our tests:
+
+- A route update whose current maneuver details have not arrived waits (`waiting` keyed by component+index); the detail message's arrival sends the turn. `reset()` clears the wait and the shown-maneuver bookkeeping. A new current maneuver with no icon clears the previous turn/HUD once (`shownId/shownIndex/shownType`); stale turns no longer stay up.
+- `tbt_side_streets` (default off, needs `tbt_standard`): a TURN at an intersection carries the iPhone junction's side-street bitmask; the sector algorithm follows HMG_Phone_Projection_TBT PhoneJunction (AGPL-3.0), itself adapted from Lambda-Carplay-AA-Bridge LeafiaCpTurn (GPL-3.0). Only junction 0, a present exit on the maneuver's side, and angles in -180..180 produce a mask.
+- A phone-sent roundabout exit angle 0 is the straight-on exit; an off ramp with no side takes the traffic side (right, or left in left-hand traffic); keep/highway changes keep our car-verified projection icons rather than 3.0's fork icons.
+- Naver Map lane regression: `CpLaneDecoder` clamps/skips per field instead of dropping the whole 0x5204 (status > 2, duplicate lane/identity/highlight, odd or >16 angles, >8 lanes) and keeps positional order; one clamped-field line carries the SourceName. Lane windows resolve by the current maneuver's linked lane (0x5202 p12), then 0x5201 p16, then the component's only cached window; clearing follows p18/state 0/stop/disconnect. `CpLaneFrame` already draws 4-direction and highlight-in-angles lanes; the native AA lane byte remains the 3-bit recommended mask, high nibble ignored.
 
 ## USB Wi-Fi kernel drivers
 

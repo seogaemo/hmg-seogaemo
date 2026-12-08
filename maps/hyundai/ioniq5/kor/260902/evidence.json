@@ -1,8 +1,10 @@
 {
   "mapped": {
+    "points_sha256": "843fa7700051f40c4bde667cd3ddf8988cd15a17af24429cbc77877d669c83de",
     "observations": [
       {
         "date": "2026-11-04",
+        "source": "kor-stock-dex-scan",
         "points": {
           "framework.bcm_service.batt_cond_indicator": {
             "class": "com.hkmc.bcm.IBCMService",
@@ -174,7 +176,6 @@
             "stock_file": "/system/app/Iap2ServerApp.odex"
           }
         },
-        "source": "kor-stock-dex-scan",
         "stock_files": {
           "/system/app/Iap2ServerApp.odex": "a672fd0e0070414f2eb70a2807117a6f",
           "/system/framework/automotive.odex": "c76b8209ef171739b177eb14e8df61dd"
@@ -182,6 +183,7 @@
       },
       {
         "date": "2026-11-07",
+        "source": "kor-stock-dex-scan",
         "points": {
           "framework.navigation_cluster.update_clu_data_new_14": {
             "class": "com.hkmc.cluster.NavigationCluster",
@@ -261,16 +263,7 @@
               "ctor": []
             },
             "stock_file": "/system/framework/automotive.odex"
-          }
-        },
-        "source": "kor-stock-dex-scan",
-        "stock_files": {
-          "/system/framework/automotive.odex": "c76b8209ef171739b177eb14e8df61dd"
-        }
-      },
-      {
-        "date": "2026-11-07",
-        "points": {
+          },
           "btsettings.pp_bt": {
             "class": "com.android.settings2.bluetooth.aW",
             "member": {
@@ -360,14 +353,35 @@
             "stock_file": "/system/app/HKMC_DiPO.odex"
           }
         },
-        "source": "kor-stock-dex-scan",
         "stock_files": {
+          "/system/framework/automotive.odex": "c76b8209ef171739b177eb14e8df61dd",
           "/system/app/HKMC_BtSettings.odex": "dc56bcfe68ceb54371ce7e08c1153cad",
           "/system/app/HKMC_DiPO.odex": "3b26cdcbf3c43f75623311f2bdfc3471"
         }
+      },
+      {
+        "date": "2026-11-10",
+        "source": "kor-stock-dex-scan",
+        "points": {
+          "dipo.carplay.telephony": {
+            "class": "com.daudio.app.dipo.telechips.CarPlayService",
+            "member": {
+              "method": "onTelephony",
+              "params": [
+                "com.daudio.app.dipo.telechips.CarPlayTelephony",
+                "boolean"
+              ],
+              "ret": "com.daudio.app.dipo.telechips.CarPlayReturn",
+              "static": false
+            },
+            "stock_file": "/system/app/HKMC_DiPO.odex"
+          }
+        },
+        "stock_files": {
+          "/system/app/HKMC_DiPO.odex": "3b26cdcbf3c43f75623311f2bdfc3471"
+        }
       }
-    ],
-    "points_sha256": "c425aeabc90bced79a57ad6b487f22a94ca285ef12fc658555673f8d4c927648"
+    ]
   },
   "physical_features": [
     {

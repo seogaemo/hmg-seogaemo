@@ -17,15 +17,22 @@ final class CpLaneDecoder {
     static final class Info {
         final int component, index, descriptionLength;
         final Lane[] lanes;
-        Info(int component, int index, Lane[] lanes, int descriptionLength) {
+        /** what a newer app sent that was clamped or dropped; null when the message was exact */
+        final String clamps;
+        Info(int component, int index, Lane[] lanes, int descriptionLength, String clamps) {
             this.component = component; this.index = index;
             this.lanes = lanes; this.descriptionLength = descriptionLength;
+            this.clamps = clamps;
+        }
+        Info(int component, int index, Lane[] lanes, int descriptionLength) {
+            this(component, index, lanes, descriptionLength, null);
         }
         String summary() {
             StringBuilder s = new StringBuilder("0x5204 comp=").append(component).append(" index=").append(index)
                     .append(" descBytes=").append(descriptionLength);
             for (Lane l : lanes) s.append(" [i").append(l.index).append(" s").append(l.status)
                     .append(" a").append(Arrays.toString(l.angles)).append(" h").append(l.highlight).append(']');
+            if (clamps != null) s.append(" clamps=").append(clamps);
             return s.toString();
         }
     }
@@ -54,17 +61,21 @@ final class CpLaneDecoder {
         if (u16(b, offset + 4) != 0x5204) return null;
         int component = -1, index = -1, description = 0;
         ArrayList<Lane> lanes = new ArrayList<Lane>();
+        StringBuilder clamps = new StringBuilder();
         for (int p = offset + 6; p < limit;) {
             int e = end(b, p, limit), id = u16(b, p + 2), v = p + 4;
             if (id == 0 || id == 1) {
                 size(v, e, 2);
-                if (id == 0) { if (component != -1) throw new IllegalArgumentException("duplicate component"); component = u16(b, v); }
-                else { if (index != -1) throw new IllegalArgumentException("duplicate index"); index = u16(b, v); }
+                int value = u16(b, v);
+                if (id == 0) { if (component != -1 && component != value) clamp(clamps, "component"); component = value; }
+                else { if (index != -1 && index != value) clamp(clamps, "index"); index = value; }
             } else if (id == 2) {
-                if (lanes.size() == 8) throw new IllegalArgumentException("lane capacity");
-                Lane l = lane(b, v, e);
-                for (Lane old : lanes) if (old.index == l.index) throw new IllegalArgumentException("duplicate lane");
-                lanes.add(l);
+                if (lanes.size() >= 8) { clamp(clamps, "lane>8"); p = e; continue; }
+                Lane l = lane(b, v, e, clamps);
+                boolean duplicate = false;
+                for (Lane old : lanes) if (old.index == l.index) duplicate = true;
+                if (duplicate) clamp(clamps, "lane" + l.index + "dup");
+                else lanes.add(l);
             } else if (id == 3) description = e - v;
             p = e;
         }
@@ -75,20 +86,35 @@ final class CpLaneDecoder {
             while (j > 0 && lanes.get(j - 1).index > l.index) { lanes.set(j, lanes.get(j - 1)); j--; }
             lanes.set(j, l);
         }
-        return new Info(component, index, lanes.toArray(new Lane[lanes.size()]), description);
+        return new Info(component, index, lanes.toArray(new Lane[lanes.size()]), description,
+                clamps.length() == 0 ? null : clamps.toString());
     }
-    private static Lane lane(byte[] b, int p, int limit) {
+
+    private static void clamp(StringBuilder clamps, String what) {
+        if (clamps.length() != 0) clamps.append(',');
+        if (clamps.length() < 96) clamps.append(what); else clamps.setLength(Math.min(96, clamps.length()));
+    }
+
+    private static Lane lane(byte[] b, int p, int limit, StringBuilder clamps) {
         int index = -1, status = -1, highlight = 1000, n = 0;
         int[] angles = new int[16];
         boolean highlighted = false;
         while (p < limit) {
             int e = end(b, p, limit), id = u16(b, p + 2), v = p + 4;
-            if (id == 0) { size(v, e, 2); if (index != -1) throw new IllegalArgumentException("duplicate lane index"); index = u16(b, v); }
-            else if (id == 1) { size(v, e, 1); if (status != -1) throw new IllegalArgumentException("duplicate status"); status = b[v] & 255; if (status > 2) throw new IllegalArgumentException("status"); }
+            if (id == 0) { size(v, e, 2); if (index != -1) clamp(clamps, "laneIndexDup"); index = u16(b, v); }
+            else if (id == 1) {
+                size(v, e, 1);
+                status = b[v] & 255;
+                if (status > 2) { clamp(clamps, "status" + status); status = 2; }
+            }
             else if (id == 2) {
-                if ((e - v) % 2 != 0 || (e - v) / 2 > 16 - n) throw new IllegalArgumentException("angles");
-                for (; v < e; v += 2) angles[n++] = (short) u16(b, v);
-            } else if (id == 3) { size(v, e, 2); if (highlighted) throw new IllegalArgumentException("duplicate highlight"); highlighted = true; highlight = (short) u16(b, v); }
+                int bytes = e - v;
+                if ((bytes & 1) != 0) clamp(clamps, "anglesOdd");
+                int count = bytes / 2;
+                if (count > 16 - n) { clamp(clamps, "angles>16"); count = 16 - n; }
+                for (int k = 0; k < count; k++, v += 2) angles[n++] = (short) u16(b, v);
+                if (bytes / 2 > count) clamp(clamps, "anglesTrunc");
+            } else if (id == 3) { size(v, e, 2); if (highlighted) clamp(clamps, "highlightDup"); highlighted = true; highlight = (short) u16(b, v); }
             p = e;
         }
         if (index < 0 || status < 0) throw new IllegalArgumentException("missing lane fields");

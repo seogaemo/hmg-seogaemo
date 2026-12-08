@@ -4,7 +4,7 @@ HMG-Seogaemo is a Gen5W head-unit app and NEMESIS package with toggleable Wi-Fi 
 
 ## Install
 
-Download `hmg-seogaemo-<v>-nemesis-usb.zip` from [Releases](https://github.com/seogaemo/hmg-seogaemo/releases), unzip it to an empty FAT32 or exFAT USB stick, and install it through NEMESIS. Remove HMG-API and HMG Leafia Plus before installing.
+Download `hmg-seogaemo-<v>-nemesis-usb.zip` from [Releases](https://github.com/seogaemo/hmg-seogaemo/releases), unzip it to an empty FAT32 or exFAT USB stick, and install it through NEMESIS. Requires NEMESIS 1.16.4 or newer; 1.17.3 is recommended for LivePatch coexistence. Remove HMG-API and HMG Leafia Plus before installing.
 
 ## Build
 

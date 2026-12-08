@@ -1,0 +1,282 @@
+// Adapted by HMG-Seogaemo from Open-HMG hmgapi-wireless-cp-aa 3.0 Park.java (hotspot
+// return, AGPL-3.0), without the car-event park/shutdown rules this runtime does not have.
+package hmgapi.mods.wireless;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.net.wifi.WifiManager;
+import android.os.Handler;
+import android.os.Looper;
+
+import hmgapi.hook.Hooks;
+import hmgapi.hook.LoadedApp;
+import hmgapi.hook.MethodHook;
+import hmgapi.hook.ModContext;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+
+/**
+ * Wireless Android Auto after the car's hotspot returns. The stock apps end a wireless session
+ * when the car is switched off (and Android shuts the head unit down), so a phone can be left
+ * without one after a quick boot or an Android restart. GPM remembers the phone of the wireless
+ * session that ended last (GalReceiverService.onDisconnected) in this module's generated runtime
+ * directory; when the hotspot is enabled again (WIFI_AP_STATE_CHANGED, or a service start with
+ * the AP already up after a quick boot) GPM asks that phone back with
+ * GalReceiverService.connectWirelessSession, unless the phone returned by itself.
+ *
+ * Only names are used (no map points): the service and its connect method are not part of the
+ * hook catalogue, so an unknown build disables this part alone. A wired session is never touched.
+ */
+final class AaReconnect {
+    private AaReconnect() {}
+
+    static final String SERVICE = "com.google.android.projection.service.GalReceiverService";
+    /** WifiManager.WIFI_AP_STATE_ENABLED, hidden in 4.4's public SDK */
+    static final int AP_ENABLED = 13;
+    static final String AP_ACTION = "android.net.wifi.WIFI_AP_STATE_CHANGED";
+    static final String AP_EXTRA = "wifi_state";
+    /** the phone file in the module's generated runtime directory (declared in owns_generated_dirs) */
+    static final String PHONE_FILE = "aa-last-phone";
+    static final long HOTSPOT_DELAY_MS = 5000;
+    /** a service start after a quick boot can find the AP already up: ask once shortly after */
+    static final long STARTUP_DELAY_MS = 8000;
+
+    static volatile Object service;
+    static volatile String lastPhone;
+    /** the main looper the delayed asks run on (the host test drives it) */
+    static volatile Handler main;
+    static volatile boolean askLogged, connectMissing;
+    static File runtime;
+
+    static void install(final ModContext mod, final LoadedApp app) {
+        if (app.context == null) return;
+        runtime = app.context.getDir("hmg-seogaemo-wireless-runtime", 0);
+        lastPhone = remembered(runtime);
+        final ClassLoader cl = app.classLoader;
+        final Handler loop = new Handler(Looper.getMainLooper());
+        main = loop;
+
+        try {
+            Hooks.findAndHookMethod(SERVICE, cl, "onCreate", new MethodHook() {
+                @Override
+                protected void afterHookedMethod(Param p) {
+                    service = p.thisObject;
+                    // A quick boot starts the service with the AP already up and no broadcast:
+                    // one delayed ask covers it, the same call the hotspot broadcast makes.
+                    main.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (hotspotUp(app.context)) askBack(mod, cl, loop, "a service start after a quick boot", 0);
+                        }
+                    }, STARTUP_DELAY_MS);
+                }
+            });
+        } catch (Throwable t) {
+            mod.error("Android Auto: GalReceiverService.onCreate", t);
+        }
+
+        // The map point tells us the session ended; the phone comes from GPM's own explorer.
+        if (hmgapi.hook.Points.has("gpm.receiver_service.disconnected")) {
+            mod.hook(cl, "gpm.receiver_service.disconnected", new MethodHook() {
+                @Override
+                protected void beforeHookedMethod(Param p) {
+                    try {
+                        String phone = phone(cl, p.thisObject);
+                        if (phone != null) {
+                            lastPhone = phone;
+                            remember(runtime, phone);
+                        }
+                    } catch (Throwable t) {
+                        mod.error("Android Auto: the phone of the session that ended", t);
+                    }
+                }
+            });
+        }
+
+        app.context.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                if (i == null || i.getIntExtra(AP_EXTRA, -1) != AP_ENABLED) return;
+                askBack(mod, cl, loop, "the car's hotspot back", HOTSPOT_DELAY_MS);
+            }
+        }, new IntentFilter(AP_ACTION));
+        mod.log("Android Auto: asks the last phone back when the hotspot returns");
+    }
+
+    /** true for WIFI_AP_STATE_ENABLED */
+    static boolean apEnabled(int state) {
+        return state == AP_ENABLED;
+    }
+
+    /** The phone on wireless Android Auto now, or null. Names only: the getter is not a map point. */
+    static String phone(ClassLoader cl, Object svc) {
+        if (svc == null) return null;
+        Object explorer = field(svc, "mWirelessExplorer");
+        if (explorer == null) {
+            try {
+                Class<?> c = Class.forName("com.google.android.projection.protocol.WirelessExplorer", false, cl);
+                Method get = method(c, "getInstance", 0);
+                if (get != null) explorer = get.invoke(null);
+                if (explorer == null) {
+                    get = method(c, "getWirelessExplorer", 0);
+                    if (get != null) explorer = get.invoke(null);
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (explorer != null) {
+            Method get = method(explorer.getClass(), "getConnectedDevice", 0);
+            if (get != null) {
+                try {
+                    Object d = get.invoke(explorer);
+                    if (validPhone(d == null ? null : String.valueOf(d))) return String.valueOf(d);
+                } catch (Throwable ignored) {}
+            }
+        }
+        Object requested = field(svc, "mStartRequestedDeviceAddress");
+        return validPhone(requested == null ? null : String.valueOf(requested)) ? String.valueOf(requested) : null;
+    }
+
+    /** is the stock AP enabled (quick boot: no state change is broadcast)? */
+    static boolean hotspotUp(Context c) {
+        try {
+            WifiManager wm = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return false;
+            Method get = method(wm.getClass(), "getWifiApState", 0);
+            return get != null && apEnabled(((Integer) get.invoke(wm)).intValue());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static void askBack(final ModContext mod, final ClassLoader cl, final Handler main, final String why, long delayMs) {
+        if (lastPhone == null || service == null) return;
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Object svc = service;
+                    if (svc == null || lastPhone == null) return;
+                    String now = phone(cl, svc);
+                    if (now != null) {
+                        // the phone came back by itself: the remembered one is stale
+                        if (now.equals(lastPhone)) lastPhone = null;
+                        return;
+                    }
+                    if (connect(svc, lastPhone)) {
+                        if (!askLogged) {
+                            askLogged = true;
+                            mod.log("Android Auto: " + why + "; asked the last phone back");
+                        }
+                        lastPhone = null;
+                    } else if (!connectMissing) {
+                        connectMissing = true;
+                        mod.log("Android Auto: GalReceiverService has no wireless connect method on this build; the phone stays disconnected");
+                    }
+                } catch (Throwable t) {
+                    mod.error("Android Auto: asking the phone back", t);
+                }
+            }
+        }, delayMs);
+    }
+
+    /** GalReceiverService.connectWirelessSession(String), or its explorer's equivalent; false when absent */
+    static boolean connect(Object svc, String phone) {
+        for (Object target : new Object[] { svc, field(svc, "mWirelessExplorer") }) {
+            if (target == null) continue;
+            for (String name : new String[] { "connectWirelessSession", "connectWireless" }) {
+                Method one = method(target.getClass(), name, 1);
+                if (one != null) {
+                    try {
+                        Class<?> p = one.getParameterTypes()[0];
+                        one.invoke(target, p == String.class ? (Object) phone : null);
+                        return true;
+                    } catch (Throwable ignored) {}
+                }
+                Method none = method(target.getClass(), name, 0);
+                if (none != null) {
+                    try {
+                        none.invoke(target);
+                        return true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return false;
+    }
+
+    static Method method(Class<?> c, String name, int args) {
+        for (Method m : c.getMethods()) {
+            if (m.getName().equals(name) && m.getParameterTypes().length == args) return m;
+        }
+        for (Method m : c.getDeclaredMethods()) {
+            if (m.getName().equals(name) && m.getParameterTypes().length == args) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    static Object field(Object o, String name) {
+        for (Class<?> c = o == null ? null : o.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(o);
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    /** a Bluetooth address or device name, as GPM's explorer reports it */
+    static boolean validPhone(String s) {
+        return s != null && s.length() > 0 && s.length() <= 64 && s.matches("[A-Za-z0-9:._ -]+");
+    }
+
+    static String remembered(File dir) {
+        if (dir == null) return null;
+        File file = new File(dir, PHONE_FILE);
+        if (!file.isFile()) return null;
+        try {
+            FileInputStream in = new FileInputStream(file);
+            try {
+                byte[] b = new byte[128];
+                int n = in.read(b);
+                String s = n <= 0 ? "" : new String(b, 0, n, "UTF-8").trim();
+                return validPhone(s) ? s : null;
+            } finally {
+                in.close();
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    static void remember(File dir, String phone) {
+        if (dir == null || !validPhone(phone)) return;
+        File tmp = new File(dir, PHONE_FILE + ".new");
+        File file = new File(dir, PHONE_FILE);
+        try {
+            if (!dir.isDirectory() && !dir.mkdir()) return;
+            FileOutputStream out = new FileOutputStream(tmp);
+            try {
+                out.write(phone.getBytes("UTF-8"));
+            } finally {
+                out.close();
+            }
+            tmp.setReadable(false, false);
+            tmp.setWritable(false, false);
+            tmp.setReadable(true, true);
+            tmp.setWritable(true, true);
+            if (!tmp.renameTo(file)) tmp.delete();
+        } catch (Throwable t) {
+            tmp.delete();
+        }
+    }
+}

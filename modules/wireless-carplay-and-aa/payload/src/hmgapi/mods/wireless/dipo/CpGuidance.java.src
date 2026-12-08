@@ -60,6 +60,14 @@ final class CpGuidance {
         return any && edge != null && edge.status == 0;
     }
 
+    /** 1 right, -1 left: the exit angle's side, else the side traffic keeps to (left in left-hand traffic). */
+    static int exitSide(int side, int exit) {
+        int a = ((exit % 360) + 360) % 360;
+        if (a >= 5 && a <= 175) return 1;
+        if (a >= 185 && a <= 355) return -1;
+        return side == 1 ? -1 : 1;
+    }
+
     /** {DisplayType, direction}, or null when the available geometry is ambiguous. */
     static int[] stock(CpTurns.Maneuver m, CpLaneDecoder.Info lanes) {
         if (m.hasExit && (m.exit < -180 || m.exit > 180)) return null;
@@ -76,8 +84,8 @@ final class CpGuidance {
         }
         if (m.junction == 1) {
             // a plain left/right inside a roundabout is the exit; its explicit angle is the exit's
-            // clock position (0 is the entry marker of the projection icon table, not a position)
-            if ((t == 1 || t == 2) && m.hasExit && m.exit != 0) return new int[] {m.side == 1 ? 33 : 32, a};
+            // clock position. A phone-sent 0 is the straight-on exit (3.0's icon table).
+            if ((t == 1 || t == 2) && m.hasExit) return new int[] {m.side == 1 ? 33 : 32, a};
             return null;
         }
         boolean left = t == 1 || t == 20 || t == 47 || t == 49;
@@ -89,8 +97,8 @@ final class CpGuidance {
             return new int[] {13, a};
         }
         if (t == 8 || t == 9 || t == 22 || t == 23) {
-            int side = t == 22 ? -1 : t == 23 ? 1 : a < 0 || a == 0 || a == 180 ? 0 : a > 180 ? -1 : 1;
-            if (side == 0) return null;
+            // An off ramp with no side (Apple Maps' highway exits): the side traffic keeps to.
+            int side = t == 22 ? -1 : t == 23 ? 1 : exitSide(m.side, a);
             if (m.hasExit && (side < 0 && a > 0 && a < 180 || side > 0 && a > 180)) return null;
             // 19 at 90 / 20 at 270 draw the exit after a lane change toward it (car-verified; the
             // name EXIT_RIGHT_COMBI_2 of 20 is misleading); otherwise the plain exit 17 / 18.

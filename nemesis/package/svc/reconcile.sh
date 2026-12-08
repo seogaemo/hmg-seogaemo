@@ -31,17 +31,8 @@ fi
 restart_cleanup() {
     [ -d "$state/restart-cleanup" ] || return 0
     cleanup_lock=$state/operation.lock
-    cleanup_tries=0
-    while ! mkdir "$cleanup_lock" 2>/dev/null; do
-        cleanup_holder=$(cat "$cleanup_lock/pid" 2>/dev/null)
-        case "$cleanup_holder" in ''|*[!0-9]*) ;; *)
-            if ! kill -0 "$cleanup_holder" 2>/dev/null; then rm -rf "$cleanup_lock"; continue; fi ;;
-        esac
-        cleanup_tries=$((cleanup_tries + 1))
-        [ "$cleanup_tries" -lt 10 ] || return 0
-        sleep 1
-    done
-    echo "$$" > "$cleanup_lock/pid"
+    . "$base/lib/lock.sh"
+    sg_lock_acquire "$cleanup_lock" 10 || return 0
     (
         SG_DATA_ROOT=$state
         HMG_SEOGAEMO_BASE=$base
@@ -49,7 +40,7 @@ restart_cleanup() {
         . "$base/lib/common.sh"
         sg_restart_cleanup_run
     ) >> "$state/reconcile.log" 2>&1 || :
-    rm -rf "$cleanup_lock"
+    sg_lock_release "$cleanup_lock"
 }
 restart_cleanup
 [ ! -f "$state/stock/paused" ] || exit 0
@@ -116,7 +107,7 @@ for id in $reverse; do
     for item in "$state/modules/$id"/prop.*/ready "$state/modules/$id"/file.*/ready \
         "$state/modules/$id"/line.*/ready "$state/modules/$id"/bind.* \
         "$state/modules/$id"/changes "$state/modules/$id"/dex.cache \
-        "$state/modules/$id"/dir.* "$state/modules/$id"/dir-order; do
+        "$state/modules/$id"/dir.* "$state/modules/$id"/dir-order "$state/modules/$id"/part.*/ready; do
         [ -f "$item" ] && baseline=1
     done
     [ "$baseline" -eq 1 ] || continue

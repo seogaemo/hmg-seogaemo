@@ -40,6 +40,9 @@ typedef unsigned long ul;
 #ifndef KTAG
 #define KTAG "hmg-seogaemo-wireless"
 #endif
+#ifndef LP_SAFE
+#define LP_SAFE "/data/nemesis/livepatch/safe"
+#endif
 #define MAXSTARTS 3
 #ifndef GUARD_DELAY
 #define GUARD_DELAY 120
@@ -162,6 +165,7 @@ int main(int argc, char **argv, char **envp)
     put("<6>" KTAG ": ");
     put(zygote ? "zygote" : "app_process");
     if (reexec) put(" (re-exec)");
+    else if (zygote && exists(LP_SAFE)) put(", hooks off (LivePatch safe mode)");
     else if (zygote && exists(HOOKDIR "/enable")) {
         if (exists(HOOKDIR "/disable")) put(", hooks off (disable file)");
         else if (!exists(HOOKLIB)) put(", hooks off (no " HOOKLIB ")");

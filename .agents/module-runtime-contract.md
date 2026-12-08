@@ -31,7 +31,7 @@ output redirection to absolute paths outside `$HMG_SEOGAEMO_STATE`, `nemesis rem
 `ip addr|link|rule|route|...`, `insmod`, `rmmod`, `modprobe`, `kill`, `nohup`, `am`, and the
 runtime-internal `sg_tool_*` and transient revert helpers.
 
-Mutation API (each call: validate target against the module's `owns_props`/`owns_files`/`owns_lines.N`,
+Mutation API (each call: validate target against the module's `owns_props`/`owns_files`/`owns_lines.N`/`owns_partitions.N`,
 baseline on first touch, perform, verify, mark applied, append ledger; non-zero on failure):
 
 | Function | Meaning |
@@ -40,11 +40,12 @@ baseline on first touch, perform, verify, mark applied, append ledger; non-zero 
 | `sg_file_put <path> <payload-rel-src> [mode] [owner:group]` | create/replace a file from `$HMG_SEOGAEMO_MODULE_DIR/<src>` atomically (path in `owns_files`); handles `/system` remount |
 | `sg_file_replace_line <path> <exact-old-line> <new-line>` | replace exactly one line that must match exactly once (e.g. comment a `featurexml.cfg` entry) |
 | `sg_file_delete <path>` | remove a file (baseline keeps its bytes) |
+| `sg_partition_put <name> <byte-offset> <payload-rel-src>` | overwrite one byte range of an allow-listed raw partition with a payload file (range in `owns_partitions.N`, stock MD5 in `known_partition.N`; see [Partition regions](#partition-regions)) |
 | `sg_bind_mount <target> <payload-rel-src>` | non-persistent bind mount, recorded; reapplied by reconcile at boot |
 | `sg_service_restart <name>` | `stop`/`start` an init service (allow-listed per module in `module.properties` `services=`) |
 | `sg_wifi_probe` | confirmed owner action only (module action `wifi_probe`): if no chip is on SDIO, turns Wi-Fi on once with the stock `svc wifi enable`, waits up to 60 s for the chip, then puts the Wi-Fi switch back (`svc wifi disable` when it was off). Leaves only the marker `$SG_DATA_ROOT/wifi-chip` (`seen`/`absent`) and a ledger row; a probe cut off with Wi-Fi on is undone by the next probe via `wifi-probe-pending`. Returns 0 chip seen, 10 none appeared, 1 failure. Wi-Fi, Bluetooth and USB may restart briefly, so the app confirms first |
 | `sg_service_call <service> <code>` | fixed Binder call, only if the exact `service:code` pair is listed in `service_calls=`; validates both arguments, enforces a 15-second timeout and records every attempted result in the ledger |
-| `sg_zygote_install <wrapper-rel-src> <loader-rel-src> <jar-rel-src>` | guarded transaction for `/system/bin/app_process`, its `app_process.hmg-seogaemo-stock` copy, the loader and JAR, and `enable`/`enabled`/`starts`/`disable` state; all eight paths must be in `owns_files`. Only the core hook host (`sg_core_hook_ensure`) calls it now |
+| `sg_zygote_install <wrapper-rel-src> <loader-rel-src> <jar-rel-src>` | guarded transaction for the entry slot (`/system/bin/app_process`, or `/system/bin/app_process.real` and `/system/bin/hmg-seogaemo-app_process` behind NEMESIS LivePatch), the `app_process.hmg-seogaemo-stock` copy, the loader and JAR, and `enable`/`enabled`/`starts`/`disable` state; every slot path and support path must be in `owns_files`. Only the core hook host (`sg_core_hook_ensure`) calls it now |
 | `sg_owned_dirs_prune <dir>...` | remove empty directories under `/system/etc/hmg-seogaemo` that are ancestors of this module's `owns_files` and that an earlier build left without a directory baseline; one ledger row each |
 | `sg_hook_register <jar-rel-src> <entry-class> <process>...` | register this module's hook jar with the core hook host (`$SG_DATA_ROOT/core/hook/mods/<id>/{hook.jar,entry,processes}`, ledgered as the module's files); a `hooks=1` manifest owns these three paths implicitly. Follow with `sg_core_hook_ensure`; after `sg_revert_all` call `sg_core_hook_release` |
 | `sg_dex_cache_track <system-jar> <app-package>` | track the Dalvik cache entry for an owned `/system/framework/*.jar` and the package's `app_hmg-seogaemo-wireless-dex` files; these two derived cache namespaces are the sole exception to explicit `owns_files` listing |
@@ -79,6 +80,12 @@ Directories created under `/system` for a payload file (`sg_mkdir_target`) are m
 scripts run with umask 077: hooks run as the system user inside DiPO and need to read and traverse them.
 State directories keep the private mode.
 
+The dispatcher, `svc/install-pending.sh` and `svc/reconcile.sh` share `lib/lock.sh` for the
+`operation.lock` directory. The owner line is `pid starttime` (kernel start time, field 22 of
+`/proc/<pid>/stat`), so a dead process, a reused pid or a writer that died between `mkdir` and its
+owner line is evicted after bounded retries; a release removes only the caller's own lock. A power
+loss therefore cannot leave the lock wedged against later installs, updates or uninstalls.
+
 `watch=boot,screen_on,usb_change` may declare only these fixed events. The package's single `watcher` service (never apply/revert) invokes `root/<id>.sh watch <event>` only while the module's desired state is on, under the root operation lock, and never passes arbitrary event names or arguments. `usb_change` observes physical USB vendor/product/devnum and manifest-owned interface ifindex (never link flags), dispatching on first observation each boot and subsequent signature changes. Its per-module signature, pending event and six-attempt retry reservation survive watcher restart, disable and stock pause. A new signature starts a fresh retry budget; successful dispatch alone clears pending. Poll roots are `/sys/bus/usb/devices` and `/sys/class/net` (`SG_USB_DEVICES_DIR` and `SG_SYS_NET_ROOT` in host tests). Details and retry budgets: [boot-lifecycle.md](boot-lifecycle.md).
 
 `restore=reboot` is reserved for modules whose only non-reversible effect is
@@ -105,10 +112,27 @@ bytes copied.
 Binder calls record the exact allow-listed pair, time, bounded Parcel summary,
 and outcome in this same ledger; export includes them.
 
-The zygote transaction copies the original executable to `app_process.hmg-seogaemo-stock` and
-verifies that backup before replacing `app_process`. The wrapper must always exec that stock
-path, including when its 3-start/120-second preload guard trips. A failure rolls back via the
-same full preflight and guarded restore as uninstall. `starts` is a dynamic decimal counter;
+The zygote transaction installs one host shared by the hook modules. Without NEMESIS LivePatch it
+replaces `/system/bin/app_process`; with the 1.17 wrapper in place (`#!/system/bin/sh` then a
+`# NEMESIS LivePatch` line, and `app_process.real` present) our host goes behind it, at
+`/system/bin/app_process.real` plus `/system/bin/hmg-seogaemo-app_process`, and NEMESIS's entry
+point is untouched. The `.real` hand-over is a script that execs our host; its bytes satisfy
+NEMESIS's stock check (`/system/bin/linker`, `com.android.internal.os.ZygoteInit`,
+`NO_ADDR_COMPAT_LAYOUT_FIXUP`; no `/data/`, `LD_PRELOAD` or `app_process.`), so a NEMESIS core
+update still accepts the unit. The stock binary is always kept at
+`app_process.hmg-seogaemo-stock`, and the wrapper execs it (including when the 3-start/120-second
+preload guard or LivePatch safe mode suppresses hooks). The stock copy and support files are
+synced before the entry point changes. A NEMESIS script without `.real` is a half-installed chain
+and is refused (`preinstall`, `sg_zygote_chain_ok`), never overwritten.
+
+Install order works both ways: if NEMESIS arrives after us, its watchdog keeps our applied wrapper
+as `.real`; the next apply or revert adopts that file (verified against the old `app_process`
+record's applied bytes), returns `.real` to the recorded stock bytes, drops the `app_process`
+record without writing over NEMESIS's script, appends a `zygote_adopt` ledger row, and then
+installs in the LivePatch slot. `sg_zygote_foreign` compares the effective entry point
+(`app_process` or `.real`) with `known_stock`, and treats our stock copy, host, loader and JAR as
+unrecorded evidence. A failure rolls back via the same full preflight and guarded restore as
+uninstall. `starts` is a dynamic decimal counter;
 its final value is captured in the ledger before restore. Dalvik cache entries in the two
 derived namespaces are captured before activation and again at revert, then restored to their
 original bytes or absence. `sg_revert_all` checks every owned path for drift before its first
@@ -136,11 +160,28 @@ the full artifact list: `tmp/overlap-inventory.md` (2026-11-06, upstream source 
   for a standalone HMG-API, then reports `pending-restart`/`head_unit`. `delete` removes only
   the catalogue paths. Every step is a ledger row (`foreign_remove`/`foreign_delete`).
   `hmgapi-wifi` (`delete`, overlaps `wifi`): with no HMG-API installed and no `wifi` record (or
-  `wifi-client`, its id before the takeover), `android.hardware.wifi.xml` byte-identical to the `wifi` payload and/or
-  `persist.wifi.state=3` are HMG-API Wi-Fi client leftovers (NEEV KOR stock has neither; seen on a
-  migrated car 2026-11-06). Clean backs up the XML, deletes it under remount, clears the property
-  and its `/data/property` file, then requires a restart. `wifi` reports these leftovers as
-  `conflict` pointing to the Car tab.
+  `wifi-client`, its id before the takeover), `android.hardware.wifi.xml` byte-identical to the `wifi` payload,
+  `/data/property/persist.wifi.state` holding `3` and/or the exact line `persist.wifi.state=3` in
+  `/system/build.prop` are Wi-Fi client leftovers of HMG-API or of the USB script "HMG Gen5W AVN
+  Wi-Fi Module Patcher" (NEEV KOR stock has none of them; XML and property seen on a migrated car
+  2026-11-06, the line on a CN7 KOR `260902` car 2026-11-14). That script (V2.0.0, a NEMESIS
+  `type=execute` script, so no installed package) appends the line to `build.prop`, or rewrites an
+  existing `persist.wifi.state=` line to it; init then sets the property again at every boot, with
+  no `/data/property` file. `wifi` reports these leftovers as `conflict` pointing to the Car tab.
+  Clean backs up the XML and deletes it under remount. It backs up `build.prop` to
+  `<data root>/foreign/hmgapi-wifi.build.prop` (`.meta`: mode, uid, gid), builds a copy without
+  that line, checks its size, and under remount renames a temporary beside the file over it, with
+  the same mode and owner and every other byte kept (`cmp` and metadata are read back). It clears
+  the property and deletes its `/data/property` file when that file held `3`, or when no file
+  existed and the line was there (a file holding another value is left alone), then requires a
+  restart. Removing the line restores stock only where the script appended it. No stock
+  `build.prop` with a `persist.wifi.state=` line is known (NEEV KOR car; on the CN7 KOR car it was
+  the last line), but a value the script overwrote cannot be told from the file: the backup stays,
+  and the script keeps its own pre-change copy in
+  `/data/nemesis/backup/hmg-wifi-module-patcher-only/<run>/build.prop`. Not covered: the script's
+  other changes, a `featurexml.cfg` line `-/system/etc/permissions/android.hardware.wifi.xml`
+  commented out with `#` and `pm install` of the stock `HKMC_WifiSettings.apk` when PackageManager
+  lacked it. The `build.prop` cleanup has only been tested off-car.
   `report` items are refused. Calling `nemesis uninstall` from our root verb is unverified on
   the car. The app shows the findings on the Car tab and cleans them only after a confirm.
 
@@ -234,7 +275,9 @@ on spaces as argv, never evaluated. Tools are fixed absolute paths `/system/bin/
   `bin/<name>.source` holds the stock MD5 and both strings; the copy is rebuilt only when they
   change. Ledger `bin_derive` (`failed` with the helper's exit code).
 - `sg_daemon_start <name>`: executable must be a regular non-symlink file; a `/system` executable
-  named by a `derived_bin.<n>=` runs as `bin/<n>` (made by `sg_bin_derive` first); starts
+  named by a `derived_bin.<n>=` runs as `bin/<n>` (made by `sg_bin_derive` first); a `@payload@`
+  executable is first made mode 700 (the package extractor writes payload files without execute
+  permission); starts
   `( cd <dir> && exec argv ) </dev/null >>daemon.<name>.log 2>&1 &` with `<dir>` the state directory, or
   `run/<name>` for a `daemon_user` daemon (log emptied at a start beyond 64 KiB),
   records boot id and PID plus the expected `/proc/<pid>/cmdline` bytes (each argument followed
@@ -438,6 +481,68 @@ The `wifi` module (built-in client role) and wireless projection never claim the
 `featurexml.cfg` line. Their exclusion is functional and role-dependent (the built-in
 radio cannot be a client and serve the stock hotspot), see [wifi.md](wifi.md); file
 safety is independent of it.
+
+## Stock-relative module payloads
+
+A restricted module may use `patch_file PATH DELTA` during apply. It claims
+exclusive file ownership just like `put_file`. The runtime validates the exact
+stock SHA-256 and resulting SHA-256 from the HSD1 payload, builds at most 8 MiB
+in a private staging file, then uses the normal guarded file commit and restore.
+A missing or changed source fails before the target is written. No module code
+runs while decoding the delta. A boot watcher cannot create a new baseline.
+
+The read-only conditions `file_has_line PATH LITERAL` and `file_md5_is PATH MD5`
+match an exact line and an exact lowercase MD5 respectively. The fixed directory
+component `/system/onebin/@onebin@/` in line and file checks and `replace_line`
+is resolved with the same validated stock property during install and apply.
+An unusable onebin fails closed. Claims always contain the resolved path.
+
+## Partition regions
+
+Some stock data is not a file: the boot splash is a raw eMMC partition read by the bootloader.
+`sg_partition_put <name> <offset> <payload-rel-src>` overwrites the byte range that starts at `<offset>`
+and is as long as the payload file. It is the only write path to a block device.
+
+- Allow-list: the runtime lists the partitions that may be written (`sg_partition_allowed`), today only
+  `splash`. Any other name returns 2. Bootloader, kernel and file-system partitions are never listed;
+  adding a name is a runtime and contract change, never a module's choice.
+- The partition is found by name, never by number: exactly one `/sys/class/block/<dev>/uevent` must hold
+  the line `PARTNAME=<name>`. The node is `/dev/block/<dev>`; it must be a block device, not a symlink,
+  with `ro` reading `0`; a unit without exactly that returns 4. Host tests point `HMG_SEOGAEMO_BLOCK_SYS_ROOT` and
+  `HMG_SEOGAEMO_BLOCK_DEV_ROOT` at fixtures (a regular file stands in for the node); on the unit both
+  are unset.
+- Range: decimal byte offset below 1,000,000,000 and payload size from 512 bytes to 16 MiB, both multiples
+  of 512, and the range must end inside the partition (`size` in 512-byte sectors).
+- Claim: `owns_partitions.N=<name>:<offset>:<length>`. Ownership is exclusive per partition: no other
+  module's manifest may claim any range of the same partition, checked at install and at every call (3).
+  Ranges of one module are identical or disjoint. `restore=reboot` and `kind=action` modules cannot
+  own ranges. Only restricted-script packages get the key (generated from `put_partition`); a
+  `raw_shell` manifest that declares it is refused as an unknown key.
+- Stock proof: the manifest needs `known_partition.N=<product glob>:<name>:<offset>:<length>:<md5>` for
+  the range and the running `ro.build.product`, else 4. The first write copies the range into the
+  baseline and refuses (3) unless its MD5 is that value. Raw bytes carry no other evidence that the
+  offsets address what the author meant, and applied bytes are never adopted as stock.
+- State: `part.<MD5-of-claim>/` in the module state directory holds `target` (the claim), `bytes` and
+  `md5` (stock range), `applied` and `applied-md5` (what we wrote), `ready`, and `pending` while a write
+  runs. The `changes` kind is `part`.
+- Write order: `pending`, then `applied`, then the `changes` line, then `dd` with `conv=notrunc`, `sync`,
+  read back and compare the MD5, drop `pending`, ledger `partition_put` (before = stock range, after =
+  payload). Each write checks the size and MD5 of its source and limits dd to the declared sector count. A range that already holds the payload is not written again.
+- A range write is not atomic, unlike a file rename. While `pending` exists the range may hold a mix of
+  both versions, so each sector must match its original or journaled replacement before apply writes the payload again and
+  revert writes the baseline again. Without `pending` the range must hash to the baseline or to the
+  applied bytes, else conflict (3) and nothing is written.
+- Revert (`sg_revert_all`): every range is checked in the restore preflight before the first restore
+  write; then the baseline bytes are written back under the same journal, the MD5 is verified and a
+  `revert` ledger row is appended. Baselines are bound to `ro.build.product` like file baselines.
+- `sg_partition_applied <claim>` is 0 when the range hashes to the applied bytes and no write is pending;
+  installed-module status uses it for every owned range.
+
+Checked on a CN7 KOR `260902` unit (2026-11-14): `PARTNAME=splash` is `mmcblk0p6`, 32768 sectors, `ro` 0
+(read-only look). Install, apply, repeated apply, the conflict on a foreign change, exact restore and the
+stock-proof refusal ran on that unit's mksh R43 and toolbox against a RAM copy of the partition's first 64
+sectors, as the shell user with the two fixture roots set. Writing the real block device as root, and the
+bootloader showing the result, are not verified on a car.
 
 ## Ownership of work areas
 
@@ -804,8 +909,8 @@ Pane/precheck decisions per module live in [wifi.md](wifi.md) and [wireless-adb.
 
 ## Restore-on-uninstall guarantees (owner priority)
 
-- Every `/system` or `/data` change made by a module is baselined before the first write and
-  restored byte-exactly on revert/uninstall. Nothing outside baselined paths/props may be written.
+- Every `/system`, `/data` or partition-range change made by a module is baselined before the first write and
+  restored byte-exactly on revert/uninstall. Nothing outside baselined paths/props/ranges may be written.
 - Restore is guarded: only undo what we wrote. If the current content is neither our applied copy
   nor the baseline (e.g. an official firmware update replaced `/system`), do not write stock bytes
   from an older firmware; report conflict, keep backups, and let the uninstall fail closed.

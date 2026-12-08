@@ -243,7 +243,7 @@ _sg_restore_preflight() {
     sg_persistent=0
     for sg_check in "$HMG_SEOGAEMO_STATE"/prop.*/ready "$HMG_SEOGAEMO_STATE"/file.*/ready \
         "$HMG_SEOGAEMO_STATE"/line.*/ready "$HMG_SEOGAEMO_STATE"/bind.* "$HMG_SEOGAEMO_STATE"/dex.cache \
-        "$HMG_SEOGAEMO_STATE"/dir.* "$HMG_SEOGAEMO_STATE"/dir-order; do
+        "$HMG_SEOGAEMO_STATE"/dir.* "$HMG_SEOGAEMO_STATE"/dir-order "$HMG_SEOGAEMO_STATE"/part.*/ready; do
         [ ! -f "$sg_check" ] || sg_persistent=1
     done
     if [ "$sg_persistent" -eq 1 ] || [ -f "$HMG_SEOGAEMO_STATE/build" ]; then
@@ -268,8 +268,24 @@ _sg_restore_preflight() {
         sg_path=$(cat "$sg_dir/path") || return 1
         sg_file_guard "$sg_path" || { sg_restore_conflict "file preflight: $sg_path"; return 3; }
     done
+    for sg_check in "$HMG_SEOGAEMO_STATE"/part.*/ready; do
+        [ -f "$sg_check" ] || continue
+        sg_dir=${sg_check%/ready}
+        sg_partition_guard "$sg_dir" ||
+            { sg_restore_conflict "partition preflight: $(cat "$sg_dir/target" 2>/dev/null)"; return 3; }
+    done
 }
-sg_remount() { case "$1" in rw|ro) nemesis remount "$1";; *) return 2;; esac; }
+# A 1.2+ package does not get LivePatch's read-only farms stepped aside by a plain remount,
+# so ask for the real directories first (1.17.1+); 1.16.x rejects the flag and falls back.
+sg_remount() {
+    case "$1" in
+        rw)
+            if nemesis remount rw --bypass-livepatch >/dev/null 2>&1; then return 0; fi
+            nemesis remount rw ;;
+        ro) nemesis remount ro ;;
+        *) return 2 ;;
+    esac
+}
 # Returning /system to read-only fails with EBUSY while a process still holds a
 # replaced or removed file (the running app_process, a loaded JAR). The write has
 # already been verified by then, so a failure here must not turn into a failed
@@ -356,11 +372,17 @@ sg_zygote_sweep() (
         case "${entry##*.}" in ''|*[!0-9]*) continue;; esac
         rm -rf "$entry" || exit 1
     done
+    for entry in "$HMG_SEOGAEMO_STATE"/zygote.link.* "$HMG_SEOGAEMO_STATE"/changes.adopt.*; do
+        [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+        case "${entry##*.}" in ''|*[!0-9]*) continue;; esac
+        rm -f "$entry" || exit 1
+    done
 )
 sg_baseline_clear() { sg_glob_on _sg_baseline_clear "$@"; }
 _sg_baseline_clear() {
     [ -n "$HMG_SEOGAEMO_STATE" ] || return 2
-    rm -rf "$HMG_SEOGAEMO_STATE"/prop.* "$HMG_SEOGAEMO_STATE"/file.* "$HMG_SEOGAEMO_STATE"/bind.*
+    rm -rf "$HMG_SEOGAEMO_STATE"/prop.* "$HMG_SEOGAEMO_STATE"/file.* "$HMG_SEOGAEMO_STATE"/bind.* \
+        "$HMG_SEOGAEMO_STATE"/part.*
     rm -f "$HMG_SEOGAEMO_STATE/build" "$HMG_SEOGAEMO_STATE/changes"
     rm -rf "$HMG_SEOGAEMO_STATE/zygote-upgrade"
     sg_zygote_sweep
@@ -941,6 +963,222 @@ sg_file_put() {
     sg_validate owns_files "$1" && sg_payload "$2" || return 2
     sg_commit_file "$1" "$sg_source" "${3:-}" "${4:-}"
 }
+# Build a checked replacement in private state and commit it like a normal file.
+sg_file_put_delta() (
+    sg_validate owns_files "$1" && sg_payload "$2" && sg_whole_exclusive "$1" || exit 2
+    sg_path_safe "$1" && [ -f "$1" ] || exit 3
+    saved=$HMG_SEOGAEMO_STATE/file.$(sg_file_key "$1") || exit 1
+    if [ "${HSM_RERUN:-0}" = 1 ] && [ ! -f "$saved/ready" ]; then exit 3; fi
+    sg_file_baseline "$1" && sg_file_guard "$1" || exit 3
+    staged=$HMG_SEOGAEMO_STATE/delta.$$
+    [ ! -e "$staged" ] && [ ! -L "$staged" ] || exit 1
+    trap 'rm -f "$staged"' EXIT
+    vm=$SG_DATA_ROOT/core/vm
+    sg_vm_prepare "$vm" || exit 1
+    if boot=$(sg_bootclasspath); then BOOTCLASSPATH=$boot; export BOOTCLASSPATH; fi
+    ANDROID_DATA="$vm" CLASSPATH="$HMG_SEOGAEMO_BASE/core/hsm/hmg-seogaemo-hsm.jar" app_process /system/bin \
+        com.seogaemo.hmg.core.hsm.HmgSeogaemoStockDelta "$saved/bytes" "$sg_source" "$staged" < /dev/null &
+    sg_bounded_wait "$!" 60 || exit 3
+    if sg_file_applied "$1" && sg_equal "$staged" "$1"; then exit 0; fi
+    sg_commit_file "$1" "$staged" "" ""
+)
+# Raw partition ranges (runtime contract, "Partition regions"). A claim is
+# <name>:<byte offset>:<byte length>. A range write is not atomic, so the pending
+# journal marks the only time the range may hold neither version.
+# Partitions a module may write ranges of. Bootloader, kernel and file-system
+# partitions are never listed: a bad write there cannot be undone from Android.
+sg_partition_allowed() { case "$1" in splash) return 0;; esac; return 2; }
+sg_partition_offset() {
+    case "$1" in ''|*[!0-9]*) return 2;; 0) return 0;; 0*) return 2;; esac
+    [ "${#1}" -le 9 ] && [ "$(($1 % 512))" -eq 0 ] || return 2
+}
+sg_partition_length() {
+    case "$1" in ''|0*|*[!0-9]*) return 2;; esac
+    [ "${#1}" -le 8 ] && [ "$1" -le 16777216 ] && [ "$(($1 % 512))" -eq 0 ] || return 2
+}
+sg_partition_claim_ok() {
+    case "$1" in *:*:*) ;; *) return 2;; esac
+    sg_pc_rest=${1#*:}
+    sg_partition_allowed "${1%%:*}" && sg_partition_offset "${sg_pc_rest%%:*}" && sg_partition_length "${sg_pc_rest#*:}"
+}
+sg_md5() {
+    sg_md5_out=$(md5 "$1") || return 1
+    set -- $sg_md5_out
+    [ "$#" -ge 1 ] && [ "${#1}" -eq 32 ] || return 1
+    case "$1" in *[!0-9a-f]*) return 1;; esac
+    sg_write "$1"
+}
+# The block node of a claim, only when the kernel names exactly one partition so,
+# it is writable and the range ends inside it; 4 when this unit has no such range.
+sg_partition_node() (
+    set +f
+    sg_partition_claim_ok "$1" || exit 2
+    name=${1%%:*}; rest=${1#*:}; offset=${rest%%:*}; length=${rest#*:}
+    sys=${HMG_SEOGAEMO_BLOCK_SYS_ROOT:-/sys/class/block}
+    dev=
+    for uevent in "$sys"/*/uevent; do
+        [ -f "$uevent" ] && grep -Fxq "PARTNAME=$name" "$uevent" || continue
+        [ -z "$dev" ] || exit 4
+        dev=${uevent%/uevent}; dev=${dev##*/}
+    done
+    case "$dev" in ''|*[!a-z0-9]*) exit 4;; esac
+    node=${HMG_SEOGAEMO_BLOCK_DEV_ROOT:-/dev/block}/$dev
+    sg_path_safe "$node" || exit 4
+    # Host tests name a fixture directory; there a regular file stands in for the node.
+    if [ -n "${HMG_SEOGAEMO_BLOCK_DEV_ROOT:-}" ]; then [ -f "$node" ] || exit 4
+    else [ -b "$node" ] || exit 4; fi
+    [ "$(cat "$sys/$dev/ro" 2>/dev/null)" = 0 ] || exit 4
+    sectors=$(cat "$sys/$dev/size" 2>/dev/null)
+    case "$sectors" in ''|0*|*[!0-9]*) exit 4;; esac
+    [ "${#sectors}" -le 9 ] && [ "$((offset / 512 + length / 512))" -le "$sectors" ] || exit 4
+    sg_print "$node"
+)
+# MD5 of the range of claim $1 on node $2.
+sg_partition_md5() (
+    rest=${1#*:}; offset=${rest%%:*}; length=${rest#*:}
+    out=$(dd if="$2" bs=512 skip="$((offset / 512))" count="$((length / 512))" 2>/dev/null | md5 /proc/self/fd/0) || exit 1
+    set -- $out
+    [ "$#" -ge 1 ] && [ "${#1}" -eq 32 ] || exit 1
+    sg_write "$1"
+)
+# Writes file $3 over the range of claim $1 on node $2.
+sg_partition_write() {
+    sg_pw_offset=${1#*:}; sg_pw_offset=${sg_pw_offset%%:*}
+    sg_pw_length=${1##*:}
+    [ -f "$3" ] && [ ! -L "$3" ] && [ "$(sg_file_size "$3")" = "$sg_pw_length" ] &&
+        [ "$(sg_md5 "$3")" = "$4" ] || return 1
+    sync && dd if="$3" of="$2" bs=512 seek="$((sg_pw_offset / 512))" count="$((sg_pw_length / 512))" conv=notrunc 2>/dev/null && sync
+}
+sg_partition_claimed() (
+    manifest=$(sg_manifest_file) || exit 2
+    while IFS='=' read -r key value; do
+        case "$key" in owns_partitions.*) [ "$value" != "$1" ] || exit 0;; esac
+    done < "$manifest"
+    exit 2
+)
+# The stock MD5 the manifest declares for claim $1 on this firmware; 4 without one.
+sg_partition_known() (
+    manifest=$(sg_manifest_file) || exit 2
+    product=$(getprop ro.build.product)
+    while IFS='=' read -r key value; do
+        case "$key" in known_partition.*) ;; *) continue;; esac
+        case "$product" in ${value%%:*}) ;; *) continue;; esac
+        rest=${value#*:}
+        [ "${rest%:*}" = "$1" ] || continue
+        sg_print "${rest##*:}"
+        exit 0
+    done < "$manifest"
+    exit 4
+)
+# One module owns a whole partition: no other manifest may claim any range of it.
+sg_partition_exclusive() (
+    while IFS= read -r manifest; do
+        [ -n "$manifest" ] || continue
+        [ "${manifest##*/}" != "${HMG_SEOGAEMO_STATE##*/}.properties" ] || continue
+        while IFS='=' read -r key value; do
+            case "$key" in owns_partitions.*) [ "${value%%:*}" != "$1" ] || exit 3;; esac
+        done < "$manifest"
+    done <<EOF
+$(sg_all_manifests)
+EOF
+)
+# 0 when the range of claim $1 still holds its declared stock bytes (read-only).
+sg_partition_stock() (
+    known=$(sg_partition_known "$1") || exit $?
+    node=$(sg_partition_node "$1") || exit $?
+    [ "$(sg_partition_md5 "$1" "$node")" = "$known" ] || exit 3
+)
+sg_partition_dir() {
+    sg_pd_key=$(sg_file_key "$1") || return 1
+    sg_print "$HMG_SEOGAEMO_STATE/part.$sg_pd_key"
+}
+# 0 when the recorded range $1 (a part.* directory) holds bytes we may replace: the
+# baseline, what we wrote, or anything while our own write is pending.
+sg_partition_guard() (
+    [ -f "$1/ready" ] || exit 1
+    claim=$(cat "$1/target") || exit 1
+    node=$(sg_partition_node "$claim") || exit 3
+    current=$(sg_partition_md5 "$claim" "$node") || exit 1
+    [ "$current" = "$(cat "$1/md5")" ] && exit 0
+    if [ -f "$1/applied-md5" ] && [ "$current" = "$(cat "$1/applied-md5")" ]; then exit 0; fi
+    [ -f "$1/pending" ] && [ -f "$1/applied" ] || exit 3
+    # During recovery accept only sectors from the two journaled versions.
+    rest=${claim#*:}; offset=${rest%%:*}; length=${rest#*:}
+    position=0
+    while [ "$position" -lt "$length" ]; do
+        sector=$(sg_partition_md5 "splash:$((offset + position)):512" "$node") || exit 3
+        original=$(sg_partition_md5 "splash:$position:512" "$1/bytes") || exit 3
+        if [ "$sector" != "$original" ]; then
+            written=$(sg_partition_md5 "splash:$position:512" "$1/applied") || exit 3
+            [ "$sector" = "$written" ] || exit 3
+        fi
+        position=$((position + 512))
+    done
+)
+sg_partition_applied() (
+    sg_check_build || exit 3
+    dir=$(sg_partition_dir "$1") || exit 1
+    [ -f "$dir/ready" ] && [ ! -f "$dir/pending" ] && [ -f "$dir/applied-md5" ] || exit 1
+    node=$(sg_partition_node "$1") || exit 3
+    [ "$(sg_partition_md5 "$1" "$node")" = "$(cat "$dir/applied-md5")" ]
+)
+sg_partition_put() (
+    sg_partition_allowed "$1" && sg_partition_offset "$2" && sg_payload "$3" || exit 2
+    length=$(sg_file_size "$sg_source") || exit 1
+    sg_partition_length "$length" || exit 2
+    claim=$1:$2:$length
+    sg_partition_claimed "$claim" || exit 2
+    sg_partition_exclusive "$1" || exit 3
+    node=$(sg_partition_node "$claim") || exit $?
+    sg_bind_build || exit 1
+    dir=$(sg_partition_dir "$claim") || exit 1
+    if [ ! -f "$dir/ready" ]; then
+        known=$(sg_partition_known "$claim") || exit $?
+        offset=$2
+        mkdir -p "$dir" || exit 1
+        dd if="$node" of="$dir/bytes.tmp.$$" bs=512 skip="$((offset / 512))" count="$((length / 512))" 2>/dev/null &&
+            [ "$(sg_file_size "$dir/bytes.tmp.$$")" = "$length" ] || { rm -f "$dir/bytes.tmp.$$"; exit 1; }
+        # Never adopt bytes that are not the declared stock as a baseline.
+        if [ "$(sg_md5 "$dir/bytes.tmp.$$")" != "$known" ]; then
+            rm -f "$dir/bytes.tmp.$$"
+            sg_log "conflict: partition range $claim is not the declared stock" || :
+            exit 3
+        fi
+        rm -f "$dir/pending" "$dir/applied" "$dir/applied-md5"
+        mv "$dir/bytes.tmp.$$" "$dir/bytes" &&
+            sg_write "$known" > "$dir/md5.tmp.$$" && mv "$dir/md5.tmp.$$" "$dir/md5" &&
+            sg_write "$claim" > "$dir/target.tmp.$$" && mv "$dir/target.tmp.$$" "$dir/target" &&
+            sg_write 1 > "$dir/ready.tmp.$$" && mv "$dir/ready.tmp.$$" "$dir/ready" || exit 1
+    fi
+    [ "$(cat "$dir/target")" = "$claim" ] || exit 1
+    sg_partition_guard "$dir" || { sg_restore_conflict "partition apply: $claim"; exit 3; }
+    wanted=$(sg_md5 "$sg_source") || exit 1
+    if [ ! -f "$dir/pending" ] && [ "$(cat "$dir/applied-md5" 2>/dev/null)" = "$wanted" ] &&
+        [ "$(sg_partition_md5 "$claim" "$node")" = "$wanted" ]; then
+        sg_changed part "$claim"
+        exit $?
+    fi
+    sg_write 1 > "$dir/pending" || exit 1
+    sg_copy "$sg_source" "$dir/applied" &&
+        sg_write "$wanted" > "$dir/applied-md5.tmp.$$" && mv "$dir/applied-md5.tmp.$$" "$dir/applied-md5" &&
+        sg_changed part "$claim" || exit 1
+    sg_partition_write "$claim" "$node" "$dir/applied" "$wanted" &&
+        [ "$(sg_partition_md5 "$claim" "$node")" = "$wanted" ] || exit 1
+    rm -f "$dir/pending" || exit 1
+    sg_ledger partition_put "$claim" "$dir/bytes" "$dir/applied" "" || exit 1
+)
+sg_partition_restore() (
+    sg_check_build || exit 3
+    dir=$(sg_partition_dir "$1") || exit 1
+    [ -f "$dir/ready" ] && [ "$(cat "$dir/target")" = "$1" ] || exit 1
+    sg_partition_guard "$dir" || { sg_restore_conflict "partition restore: $1"; exit 3; }
+    node=$(sg_partition_node "$1") || exit 3
+    stock=$(cat "$dir/md5") || exit 1
+    if [ ! -f "$dir/pending" ] && [ "$(sg_partition_md5 "$1" "$node")" = "$stock" ]; then exit 0; fi
+    sg_write 1 > "$dir/pending" || exit 1
+    sg_partition_write "$1" "$node" "$dir/bytes" "$stock" && [ "$(sg_partition_md5 "$1" "$node")" = "$stock" ] || exit 1
+    rm -f "$dir/pending"
+)
 # Shared text transactions. Subshells keep their scratch variables out of the
 # existing whole-file runtime. The dispatcher holds the global operation lock.
 sg_line_text() {
@@ -1920,7 +2158,9 @@ sg_daemon_start() {
             fi
             shift
             set -- "$sg_dm_exec" "$@" ;;
-        *) sg_payload "${1#"$HMG_SEOGAEMO_MODULE_DIR/"}" || return 2 ;;
+        *) sg_payload "${1#"$HMG_SEOGAEMO_MODULE_DIR/"}" || return 2
+            # The package extractor writes payload files without execute permission.
+            chmod 700 "$1" || return 1 ;;
     esac
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
     # Expected /proc/<pid>/cmdline: every argument followed by one NUL byte.
@@ -2297,12 +2537,20 @@ sg_zygote_upgrade() (
     journal=$HMG_SEOGAEMO_STATE/zygote-upgrade
     sg_zygote_sweep || exit 1
     sg_check_build && sg_applied "$sg_stock" && [ -x "$sg_stock" ] || exit 3
+    if [ "$sg_livepatch" -eq 1 ] && [ ! -f "$sg_zygote_link" ]; then
+        sg_zygote_link=$HMG_SEOGAEMO_STATE/zygote.link.$$
+        sg_zygote_link_text > "$sg_zygote_link" || exit 1
+    fi
+    sg_upgrade_parts='loader jar wrapper'
+    if [ "$sg_livepatch" -eq 1 ]; then sg_upgrade_parts='host loader jar link'; fi
     changed=0
-    for part in loader jar wrapper; do
+    for part in $sg_upgrade_parts; do
         case "$part" in
             loader) target=$sg_lib; source=$sg_loader; mode=0644;;
             jar) target=$sg_framework; source=$sg_jar; mode=0644;;
             wrapper) target=$sg_bin; source=$sg_wrapper; mode=0755;;
+            host) target=$sg_host; source=$sg_wrapper; mode=0755;;
+            link) target=$sg_real; source=$sg_zygote_link; mode=0755;;
         esac
         key=$(sg_file_key "$target") || exit 1
         sg_applied "$target" || sg_zygote_prepared "$target" || {
@@ -2326,11 +2574,13 @@ sg_zygote_upgrade() (
     if [ ! -f "$journal/ready" ]; then
         prepare=$HMG_SEOGAEMO_STATE/zygote-prepare.$$
         mkdir -p "$prepare" || exit 1
-        for part in loader jar wrapper; do
+        for part in $sg_upgrade_parts; do
             case "$part" in
                 loader) target=$sg_lib; source=$sg_loader; mode=0644;;
                 jar) target=$sg_framework; source=$sg_jar; mode=0644;;
                 wrapper) target=$sg_bin; source=$sg_wrapper; mode=0755;;
+                host) target=$sg_host; source=$sg_wrapper; mode=0755;;
+                link) target=$sg_real; source=$sg_zygote_link; mode=0755;;
             esac
             key=$(sg_file_key "$target") || exit 1
             mkdir -p "$prepare/$key" &&
@@ -2365,11 +2615,13 @@ sg_zygote_upgrade() (
         sg_file_mark_applied "$target" || exit 1
         sg_ledger dex_invalidate "$target" "$HMG_SEOGAEMO_STATE/file.$key/bytes" /dev/null "" || exit 1
     done
-    for part in loader jar wrapper; do
+    for part in $sg_upgrade_parts; do
         case "$part" in
             loader) target=$sg_lib; mode=0644;;
             jar) target=$sg_framework; mode=0644;;
             wrapper) target=$sg_bin; mode=0755;;
+            host) target=$sg_host; mode=0755;;
+            link) target=$sg_real; mode=0755;;
         esac
         key=$(sg_file_key "$target") || exit 1
         sg_commit_file "$target" "$journal/$key/next" "$mode" 0:0 || exit $?
@@ -2380,46 +2632,160 @@ sg_zygote_upgrade() (
     sync && mv "$journal" "$HMG_SEOGAEMO_STATE/zygote-retired.$$" &&
         rm -rf "$HMG_SEOGAEMO_STATE/zygote-retired.$$"
 )
+# NEMESIS 1.17 LivePatch keeps its own script at /system/bin/app_process and execs
+# /system/bin/app_process.real. Our host belongs behind that script so LivePatch's boot-apply
+# still runs and a NEMESIS update still finds a stock .real to check.
+sg_zygote_is_livepatch() (
+    sg_lp_bin=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_lp_real=${SG_TARGET_ROOT:-}/system/bin/app_process.real
+    [ -f "$sg_lp_bin" ] && [ -f "$sg_lp_real" ] || return 1
+    { read -r sg_lp_a; read -r sg_lp_b; } 2>/dev/null < "$sg_lp_bin"
+    case $sg_lp_a$sg_lp_b in
+        '#!/system/bin/sh'*'NEMESIS LivePatch'*) return 0 ;;
+    esac
+    return 1
+)
+# 0 when the entry point is stock or belongs to a complete LivePatch chain; 1 for a
+# NEMESIS script whose real binary is missing (half-installed; never write over it).
+sg_zygote_chain_ok() (
+    sg_ck_bin=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_ck_real=$sg_ck_bin.real
+    [ -f "$sg_ck_bin" ] || return 0
+    { read -r sg_ck_a; read -r sg_ck_b; } 2>/dev/null < "$sg_ck_bin"
+    case $sg_ck_a$sg_ck_b in
+        '#!/system/bin/sh'*'NEMESIS LivePatch'*) [ -f "$sg_ck_real" ] || return 1 ;;
+    esac
+    return 0
+)
+sg_zygote_slot() {
+    if sg_zygote_is_livepatch; then
+        sg_print "${SG_TARGET_ROOT:-}/system/bin/app_process.real"
+    else
+        sg_print "${SG_TARGET_ROOT:-}/system/bin/app_process"
+    fi
+}
+# The LivePatch hand-over. A script here keeps NEMESIS's stock check for .real happy
+# (linker, ZygoteInit, NO_ADDR_COMPAT_LAYOUT_FIXUP; no /data/, LD_PRELOAD or
+# "app_process."), so a NEMESIS update does not refuse the unit.
+sg_zygote_link_text() {
+    sg_print '#!/system/bin/sh'
+    sg_print '# HMG-Seogaemo hand-over behind the NEMESIS LivePatch wrapper'
+    sg_print '# The stock program is a dynamic AOSP binary started by /system/bin/linker through'
+    sg_print '# com.android.internal.os.ZygoteInit; NO_ADDR_COMPAT_LAYOUT_FIXUP marks its re-exec'
+    sg_print "exec ${SG_TARGET_ROOT:-}/system/bin/hmg-seogaemo-app_process \"\$@\""
+}
+# NEMESIS installed after us: its watchdog keeps whatever was behind its new wrapper as the
+# real binary (our applied wrapper) and puts its script in front. Move our ledger to that file
+# so disable restores stock behind NEMESIS instead of overwriting NEMESIS's script.
+sg_zygote_adopt_livepatch() (
+    set +f
+    sg_al_bin=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_al_real=$sg_al_bin.real
+    sg_al_key=$(sg_file_key "$sg_al_bin") || exit 1
+    sg_al_rec=$HMG_SEOGAEMO_STATE/file.$sg_al_key
+    [ -f "$sg_al_rec/ready" ] || exit 0
+    if [ -f "$sg_al_rec/applied" ] && sg_equal "$sg_al_rec/applied" "$sg_al_real"; then
+        # NEMESIS copied our applied wrapper here. Put the stock bytes back before they become
+        # the baseline, keeping this file's copied metadata.
+        read sg_al_mode sg_al_uid sg_al_gid < "$sg_al_rec/meta" || exit 1
+        sg_al_tmp=$sg_al_real.hmg-seogaemo.$$
+        sg_remount rw || exit 1
+        cp "$sg_al_rec/bytes" "$sg_al_tmp" &&
+            chmod "$sg_al_mode" "$sg_al_tmp" &&
+            { chown "$sg_al_uid.$sg_al_gid" "$sg_al_tmp" 2>/dev/null ||
+                chown "$sg_al_uid:$sg_al_gid" "$sg_al_tmp"; } &&
+            mv "$sg_al_tmp" "$sg_al_real" || { sg_remount_ro; exit 1; }
+        sg_remount_ro
+        sg_sweep_temps "$sg_al_real" || :
+    elif [ -f "$sg_al_rec/bytes" ] && ! sg_equal "$sg_al_rec/bytes" "$sg_al_real"; then
+        # NEMESIS took app_process but .real is neither our applied wrapper nor our stock:
+        # somebody else changed it; keep the record and let the conflict show.
+        sg_log "livepatch: app_process adopted, .real is not our wrapper or stock" || :
+        exit 3
+    fi
+    rm -rf "$sg_al_rec" || exit 1
+    if [ -f "$HMG_SEOGAEMO_STATE/changes" ]; then
+        sg_al_changes=$HMG_SEOGAEMO_STATE/changes.adopt.$$
+        : > "$sg_al_changes" || exit 1
+        while IFS='	' read -r sg_al_kind sg_al_target; do
+            [ "$sg_al_kind:$sg_al_target" = "file:$sg_al_bin" ] || sg_print "$sg_al_kind	$sg_al_target" || exit 1
+        done < "$HMG_SEOGAEMO_STATE/changes" >> "$sg_al_changes" || { rm -f "$sg_al_changes"; exit 1; }
+        mv "$sg_al_changes" "$HMG_SEOGAEMO_STATE/changes" || exit 1
+    fi
+    sg_ledger zygote_adopt "$sg_al_bin" "" "" "" nemesis-livepatch || exit 1
+)
 sg_zygote_install() {
     sg_payload "$1" || return 2; sg_wrapper=$sg_source
     sg_payload "$2" || return 2; sg_loader=$sg_source
     sg_payload "$3" || return 2; sg_jar=$sg_source
-    sg_bin=${SG_TARGET_ROOT:-}/system/bin/app_process
-    sg_stock=${SG_TARGET_ROOT:-}/system/bin/app_process.hmg-seogaemo-stock
+    sg_base=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_real=$sg_base.real
+    sg_host=${SG_TARGET_ROOT:-}/system/bin/hmg-seogaemo-app_process
+    sg_stock=$sg_base.hmg-seogaemo-stock
     sg_lib=${SG_TARGET_ROOT:-}/system/lib/${SG_ZYGOTE_LIB:-libhmg_seogaemo_wireless_hook.so}
     sg_framework=${SG_TARGET_ROOT:-}/system/framework/${SG_ZYGOTE_JAR:-hmg-seogaemo-wireless-hook.jar}
-    for sg_target in "$sg_bin" "$sg_stock" "$sg_lib" "$sg_framework" \
+    sg_livepatch=0
+    if sg_zygote_is_livepatch; then sg_livepatch=1; sg_bin=$sg_real; else sg_bin=$sg_base; fi
+    # All paths are declared even when a slot is not written: they carry the swap's ownership.
+    for sg_target in "$sg_base" "$sg_real" "$sg_host" "$sg_stock" "$sg_lib" "$sg_framework" \
         "$HMG_SEOGAEMO_STATE/enable" "$HMG_SEOGAEMO_STATE/enabled" \
         "$HMG_SEOGAEMO_STATE/starts" "$HMG_SEOGAEMO_STATE/disable"; do
         sg_validate owns_files "$sg_target" || return 2
+    done
+    for sg_target in "$sg_bin" "$sg_stock" "$sg_host" "$sg_lib" "$sg_framework" \
+        "$HMG_SEOGAEMO_STATE/enable" "$HMG_SEOGAEMO_STATE/enabled" \
+        "$HMG_SEOGAEMO_STATE/starts" "$HMG_SEOGAEMO_STATE/disable"; do
         sg_whole_exclusive "$sg_target" || return 3
     done
     [ -f "$sg_bin" ] || return 3
+    sg_zygote_chain_ok || return 3
+    [ "$sg_livepatch" -eq 0 ] || sg_zygote_adopt_livepatch || return 3
+    sg_zygote_link=$HMG_SEOGAEMO_STATE/zygote.link.$$
     if sg_applied "$sg_bin" || [ -f "$HMG_SEOGAEMO_STATE/zygote-upgrade/ready" ]; then
         sg_zygote_upgrade
-        return $?
+        sg_upgrade_rc=$?
+        rm -f "$sg_zygote_link"
+        return "$sg_upgrade_rc"
     fi
-    [ ! -e "$sg_stock" ] || return 3
-    for sg_target in "$sg_bin" "$sg_stock" "$sg_lib" "$sg_framework" \
+    if [ "$sg_livepatch" -eq 1 ]; then sg_zygote_link_text > "$sg_zygote_link" || return 1; fi
+    for sg_target in "$sg_bin" "$sg_stock" "$sg_host" "$sg_lib" "$sg_framework" \
         "$HMG_SEOGAEMO_STATE/enable" "$HMG_SEOGAEMO_STATE/enabled" \
         "$HMG_SEOGAEMO_STATE/starts" "$HMG_SEOGAEMO_STATE/disable"; do
-        sg_file_baseline "$sg_target" || return 1
+        sg_file_baseline "$sg_target" || { rm -f "$sg_zygote_link"; return 1; }
     done
-    sg_stock_saved=$HMG_SEOGAEMO_STATE/file.$(sg_file_key "$sg_bin") || return 1
-    read sg_stock_mode sg_stock_uid sg_stock_gid < "$sg_stock_saved/meta" || return 1
+    sg_stock_saved=$HMG_SEOGAEMO_STATE/file.$(sg_file_key "$sg_bin") || { rm -f "$sg_zygote_link"; return 1; }
+    # A stock copy from an earlier wrapper generation is reused only while it is the same stock.
+    if [ -e "$sg_stock" ] && ! sg_equal "$sg_stock_saved/bytes" "$sg_stock"; then
+        rm -f "$sg_zygote_link"; return 3
+    fi
+    read sg_stock_mode sg_stock_uid sg_stock_gid < "$sg_stock_saved/meta" || { rm -f "$sg_zygote_link"; return 1; }
     sg_empty=$HMG_SEOGAEMO_STATE/zygote.empty.$$
     sg_zero=$HMG_SEOGAEMO_STATE/zygote.zero.$$
     : > "$sg_empty"; sg_write "0" > "$sg_zero"
     sg_rc=0
     sg_commit_file "$sg_stock" "$sg_stock_saved/bytes" "$sg_stock_mode" "$sg_stock_uid:$sg_stock_gid" || sg_rc=1
+    if [ "$sg_rc" -eq 0 ] && [ "$sg_livepatch" -eq 1 ]; then
+        sg_commit_file "$sg_host" "$sg_wrapper" 0755 0:0 || sg_rc=1
+    fi
     if [ "$sg_rc" -eq 0 ]; then sg_commit_file "$sg_lib" "$sg_loader" 0644 0:0 || sg_rc=1; fi
     if [ "$sg_rc" -eq 0 ]; then sg_commit_file "$sg_framework" "$sg_jar" 0644 0:0 || sg_rc=1; fi
     if [ "$sg_rc" -eq 0 ]; then sg_commit_file "$HMG_SEOGAEMO_STATE/starts" "$sg_zero" 0600 0:0 || sg_rc=1; fi
     if [ "$sg_rc" -eq 0 ]; then sg_file_delete "$HMG_SEOGAEMO_STATE/disable" || sg_rc=1; fi
     if [ "$sg_rc" -eq 0 ]; then sg_commit_file "$HMG_SEOGAEMO_STATE/enabled" "$sg_empty" 0600 0:0 || sg_rc=1; fi
     if [ "$sg_rc" -eq 0 ]; then sg_commit_file "$HMG_SEOGAEMO_STATE/enable" "$sg_empty" 0600 0:0 || sg_rc=1; fi
-    if [ "$sg_rc" -eq 0 ]; then sg_commit_file "$sg_bin" "$sg_wrapper" 0755 0:0 || sg_rc=1; fi
-    rm -f "$sg_empty" "$sg_zero"
+    # The stock copy and libraries must reach storage before the entry point changes: a reset
+    # between the two would otherwise leave a wrapper in front of a missing or short stock file.
+    if [ "$sg_rc" -eq 0 ]; then sync || sg_rc=1; fi
+    if [ "$sg_rc" -eq 0 ] && [ "$sg_livepatch" -eq 1 ]; then
+        sg_commit_file "$sg_real" "$sg_zygote_link" 0755 0:0 || sg_rc=1
+    fi
+    if [ "$sg_rc" -eq 0 ] && [ "$sg_livepatch" -eq 0 ]; then
+        sg_commit_file "$sg_bin" "$sg_wrapper" 0755 0:0 || sg_rc=1
+    fi
+    if [ "$sg_rc" -eq 0 ] && [ "$sg_livepatch" -eq 1 ]; then
+        [ -x "$sg_real" ] && [ -x "$sg_host" ] && sg_equal "$sg_zygote_link" "$sg_real" || sg_rc=1
+    fi
+    rm -f "$sg_empty" "$sg_zero" "$sg_zygote_link"
     if [ "$sg_rc" -ne 0 ]; then sg_revert_all || sg_log 'zygote rollback blocked'; return 1; fi
     [ -f "$sg_stock" ] && [ -x "$sg_stock" ] && sg_equal "$sg_stock_saved/bytes" "$sg_stock"
 }
@@ -2427,27 +2793,45 @@ sg_zygote_install() {
 # file baseline for it (or an upgrade journal); every guarded revert path then
 # applies. Without that record nothing we wrote is recoverable, so these (and
 # only these) count as evidence of an unrecorded swap and are reported together
-# in one conflict line: the stock backup, our hook .so and .jar, and an
-# app_process that is not the known stock build (module.properties
-# `known_stock.N=<product glob>:<path>:<md5>`). The wrapper's own guard state
-# (`enable`, `enabled`, `starts`, `disable` in the module state directory) is
-# NOT evidence: the live wrapper recreates `starts` after a revert and `disable`
-# is its documented manual off switch. `sg_zygote_guard_sweep` removes them.
-# Returns 0 when clean, owned or not applicable, 3 on a conflict.
+# in one conflict line: the stock backup, our hook host/.so/.jar, and the binary
+# behind the entry point when it is not the known stock build
+# (module.properties `known_stock.N=<product glob>:<path>:<md5>`). Behind NEMESIS
+# LivePatch that binary is app_process.real; app_process is NEMESIS's script, not
+# ours. The wrapper's own guard state (`enable`, `enabled`, `starts`, `disable` in
+# the module state directory) is NOT evidence: the live wrapper recreates `starts`
+# after a revert and `disable` is its documented manual off switch.
+# `sg_zygote_guard_sweep` removes them. Returns 0 when clean, owned or not
+# applicable, 3 on a conflict.
 sg_zygote_foreign() (
-    sg_bin=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_base=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_bin=$(sg_zygote_slot) || exit 1
     sg_validate owns_files "$sg_bin" || exit 0
     key=$(sg_file_key "$sg_bin") || exit 1
     [ ! -f "$HMG_SEOGAEMO_STATE/file.$key/ready" ] || exit 0
     [ ! -f "$HMG_SEOGAEMO_STATE/zygote-upgrade/ready" ] || exit 0
-    # The swap is recorded when the other owner (core hook host or the CarPlay module) holds it.
     set +f
+    # NEMESIS installed after us: our applied app_process bytes now sit at .real and the
+    # base record still explains them. That is owned evidence, not drift.
+    if [ "$sg_bin" != "$sg_base" ]; then
+        sg_fg_base_key=$(sg_file_key "$sg_base") || exit 1
+        for sg_fg_applied in "$SG_DATA_ROOT"/modules/*/file."$sg_fg_base_key"/applied; do
+            [ -f "$sg_fg_applied" ] || continue
+            sg_equal "$sg_fg_applied" "$sg_bin" && exit 0
+        done
+        # A failed adoption leaves the base record pointing at stock that is already .real.
+        for sg_fg_bytes in "$SG_DATA_ROOT"/modules/*/file."$sg_fg_base_key"/bytes; do
+            [ -f "$sg_fg_bytes" ] || continue
+            sg_equal "$sg_fg_bytes" "$sg_bin" && exit 0
+        done
+    fi
+    # The swap is recorded when the other owner (core hook host or the CarPlay module) holds it.
     for owner in "$SG_DATA_ROOT"/modules/*/file."$key"/ready; do
         [ -f "$owner" ] || continue
         case "$owner" in "$HMG_SEOGAEMO_STATE"/*) ;; *) exit 0;; esac
     done
     found=
-    for item in "$sg_bin.hmg-seogaemo-stock" \
+    for item in "$sg_base.hmg-seogaemo-stock" \
+        "${SG_TARGET_ROOT:-}/system/bin/hmg-seogaemo-app_process" \
         "${SG_TARGET_ROOT:-}/system/lib/${SG_ZYGOTE_LIB:-libhmg_seogaemo_wireless_hook.so}" \
         "${SG_TARGET_ROOT:-}/system/framework/${SG_ZYGOTE_JAR:-hmg-seogaemo-wireless-hook.jar}"; do
         if [ -e "$item" ] || [ -L "$item" ]; then
@@ -2459,7 +2843,10 @@ sg_zygote_foreign() (
     while IFS='=' read -r field value; do
         case "$field" in known_stock.*) ;; *) continue;; esac
         glob=${value%%:*}; rest=${value#*:}
-        [ "${rest%%:*}" = /system/bin/app_process ] || continue
+        case "${rest%%:*}" in
+            /system/bin/app_process|/system/bin/app_process.real) ;;
+            *) continue ;;
+        esac
         case "$product" in $glob) expected=${rest#*:};; esac
     done < "$(sg_manifest_file)"
     unknown=0
@@ -2485,7 +2872,7 @@ sg_zygote_foreign() (
 # no-op while the module owns the swap. A directory in place of a guard file is
 # not ours: conflict, nothing more is touched.
 sg_zygote_guard_sweep() (
-    sg_bin=${SG_TARGET_ROOT:-}/system/bin/app_process
+    sg_bin=$(sg_zygote_slot) || exit 1
     sg_validate owns_files "$sg_bin" || exit 0
     key=$(sg_file_key "$sg_bin") || exit 1
     [ ! -f "$HMG_SEOGAEMO_STATE/file.$key/ready" ] || exit 0
@@ -2519,7 +2906,7 @@ sg_core_hook_manifest() {
     mkdir -p "$sg_ch_dir/mods" && chmod 700 "$SG_DATA_ROOT/core" "$sg_ch_dir" "$sg_ch_dir/mods" || return 1
     {
         sg_print id=core-hook restart=head_unit
-        sg_print "owns_files=$sg_ch_t/system/bin/app_process,$sg_ch_t/system/bin/app_process.hmg-seogaemo-stock,$sg_ch_t/system/lib/libhmg_seogaemo_hook.so,$sg_ch_t/system/framework/hmg-seogaemo-hook.jar,$HMG_SEOGAEMO_STATE/enable,$HMG_SEOGAEMO_STATE/enabled,$HMG_SEOGAEMO_STATE/starts,$HMG_SEOGAEMO_STATE/disable"
+        sg_print "owns_files=$sg_ch_t/system/bin/app_process,$sg_ch_t/system/bin/app_process.real,$sg_ch_t/system/bin/hmg-seogaemo-app_process,$sg_ch_t/system/bin/app_process.hmg-seogaemo-stock,$sg_ch_t/system/lib/libhmg_seogaemo_hook.so,$sg_ch_t/system/framework/hmg-seogaemo-hook.jar,$HMG_SEOGAEMO_STATE/enable,$HMG_SEOGAEMO_STATE/enabled,$HMG_SEOGAEMO_STATE/starts,$HMG_SEOGAEMO_STATE/disable"
         # The stock app_process MD5 is declared by the CarPlay package (stock_file.1).
         for sg_ch_m in "$SG_DATA_ROOT/installed/wireless-carplay-and-aa.properties" "$HMG_SEOGAEMO_BASE/modules/wireless-carplay-and-aa.properties"; do
             grep '^known_stock\.[0-9]*=.*:/system/bin/app_process:' "$sg_ch_m" 2>/dev/null && break
@@ -2528,7 +2915,7 @@ sg_core_hook_manifest() {
         mv "$sg_ch_dir/core-hook.properties.tmp.$$" "$sg_ch_dir/core-hook.properties"
 }
 sg_core_hook_owned() {
-    sg_ch_key=$(sg_file_key "${SG_TARGET_ROOT:-}/system/bin/app_process") || return 1
+    sg_ch_key=$(sg_file_key "$(sg_zygote_slot)") || return 1
     [ -f "$SG_DATA_ROOT/modules/core-hook/file.$sg_ch_key/ready" ]
 }
 # Removes our own empty directories under /system/etc/hmg-seogaemo (left by earlier
@@ -2584,7 +2971,7 @@ sg_core_hook_ensure() (
     sg_zygote_foreign || exit 3
     if ! sg_restore_material; then sg_zygote_guard_sweep || exit 3; fi
     # Only a first install replaces the running zygote; re-applies keep the live wrapper.
-    key=$(sg_file_key "${SG_TARGET_ROOT:-}/system/bin/app_process") || exit 1
+    key=$(sg_file_key "$(sg_zygote_slot)") || exit 1
     was=0
     [ ! -f "$HMG_SEOGAEMO_STATE/file.$key/applied" ] || was=1
     sg_dex_cache_track /system/framework/hmg-seogaemo-hook.jar android || exit $?
@@ -2614,7 +3001,7 @@ _sg_restore_material() {
     for sg_material in "$HMG_SEOGAEMO_STATE"/prop.*/ready "$HMG_SEOGAEMO_STATE"/file.*/ready \
         "$HMG_SEOGAEMO_STATE"/line.*/ready "$HMG_SEOGAEMO_STATE"/bind.* \
         "$HMG_SEOGAEMO_STATE"/changes "$HMG_SEOGAEMO_STATE"/dex.cache \
-        "$HMG_SEOGAEMO_STATE"/dir.* "$HMG_SEOGAEMO_STATE"/dir-order; do
+        "$HMG_SEOGAEMO_STATE"/dir.* "$HMG_SEOGAEMO_STATE"/dir-order "$HMG_SEOGAEMO_STATE"/part.*/ready; do
         [ ! -f "$sg_material" ] || return 0
     done
     return 1
@@ -2623,11 +3010,19 @@ _sg_restore_material() {
 # restarts: record that (best effort) so status and a repeated restore report
 # pending-restart instead of "off".
 sg_revert_all() {
+    # NEMESIS installed after us moved our wrapper behind its own script. Release the old
+    # app_process record against .real before the guarded restore looks at it, so NEMESIS's
+    # entry point is never overwritten.
+    sg_rv_swap=0
+    if sg_zygote_is_livepatch; then
+        sg_rv_base_key=$(sg_file_key "${SG_TARGET_ROOT:-}/system/bin/app_process") || return 1
+        [ ! -f "$HMG_SEOGAEMO_STATE/file.$sg_rv_base_key/applied" ] || sg_rv_swap=1
+        sg_zygote_adopt_livepatch || return 3
+    fi
     # An unrecorded swap is not stock, whatever the snapshots say: refuse first.
     sg_zygote_foreign || return 3
-    sg_rv_swap=0
-    if sg_validate owns_files "${SG_TARGET_ROOT:-}/system/bin/app_process"; then
-        sg_rv_key=$(sg_file_key "${SG_TARGET_ROOT:-}/system/bin/app_process") || return 1
+    if sg_validate owns_files "$(sg_zygote_slot)"; then
+        sg_rv_key=$(sg_file_key "$(sg_zygote_slot)") || return 1
         if [ -f "$HMG_SEOGAEMO_STATE/file.$sg_rv_key/applied" ] || [ -f "$HMG_SEOGAEMO_STATE/zygote-upgrade/ready" ]; then sg_rv_swap=1; fi
     fi
     sg_zygote_guard_sweep || return $?
@@ -2686,6 +3081,13 @@ sg_revert_all_run() {
                 if [ "$sg_system" -eq 1 ]; then sg_remount_ro; fi
                 [ "$sg_rc" -eq 0 ] || return "$sg_rc"
                 sg_ledger revert "$sg_target" "$sg_revert_before" "$sg_saved/bytes" "$sg_saved/meta" || return 1 ;;
+            part)
+                sg_saved=$(sg_partition_dir "$sg_target") || return 1
+                if [ -f "$sg_saved/applied" ]; then
+                    sg_copy "$sg_saved/applied" "$sg_revert_before" || return 1
+                else rm -f "$sg_revert_before"; fi
+                sg_partition_restore "$sg_target" || return $?
+                sg_ledger revert "$sg_target" "$sg_revert_before" "$sg_saved/bytes" "" || return 1 ;;
             *) return 1 ;;
         esac
         rm -f "$sg_revert_before"

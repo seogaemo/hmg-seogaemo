@@ -6,6 +6,7 @@ umask 077
 
 # Same @onebin@ path as owns_lines.N; empty when ro.mobis.onebindir is unusable.
 FEATURE=$(sg_onebin_path /system/onebin/@onebin@/featurexml.cfg) || FEATURE=
+id=${HMG_SEOGAEMO_MODULE_DIR##*/}
 ASSET=/system/etc/hmg-seogaemo/wireless-carplay-and-aa
 RESTART_DETAIL='restart unit to start wireless CarPlay and Android Auto'
 # The hooks load through the core hook host; apps read the world-readable copy of the jar.
@@ -20,6 +21,8 @@ fail() { sg_status failed none "$1"; }
 conflict() { sg_status conflict none "$1"; }
 incompatible() { sg_status incompatible none "$1"; }
 hooked() { sg_applied "$SG_DATA_ROOT/core/hook/mods/${HMG_SEOGAEMO_STATE##*/}/entry"; }
+# A toggle's saved value, or its declared default (the root dispatcher validates the value itself).
+setting() { sv_value=$(cat "$(path "$SG_DATA_ROOT/settings/$id/$1")" 2>/dev/null) || sv_value=; case "$sv_value" in on|off) sg_print "$sv_value" ;; *) sg_print "$2" ;; esac; }
 # Before the core hook host, this module installed its own app_process wrapper.
 legacy() { sg_applied /system/bin/app_process || [ -f "$HMG_SEOGAEMO_STATE/zygote-upgrade/ready" ]; }
 # A boot reapply must not replace a jar that running apps hold open with identical bytes:
@@ -242,6 +245,23 @@ status() {
 if [ "$#" -eq 2 ] && [ "$1" = action ]; then
     [ "$2" = tbt_reset ] || exit 2
     set -- tbt-reset
+fi
+# The root dispatcher's read-only check: a standard-format turn needs turn-by-turn itself.
+if [ "$#" -eq 3 ] && [ "$1" = setting-ok ]; then
+    case "$2:$3" in
+        tbt:on|tbt:off|tbt_standard:on|tbt_standard:off|aa_reconnect:on|aa_reconnect:off|tbt_side_streets:on|tbt_side_streets:off) ;;
+        *) exit 2 ;;
+    esac
+    if [ "$2" = tbt_standard ] && [ "$3" = on ] && [ "$(setting tbt on)" = off ]; then
+        sg_status conflict none 'Android Auto turns are off; turn them on first'; exit 3
+    fi
+    if [ "$2" = tbt_side_streets ] && [ "$3" = on ] && [ "$(setting tbt_standard on)" = off ]; then
+        sg_status conflict none 'Side streets need the car turn format'; exit 3
+    fi
+    if [ "$2" = tbt_standard ] && [ "$3" = off ] && [ "$(setting tbt_side_streets off)" = on ]; then
+        sg_status conflict none 'Turn off CarPlay side streets first'; exit 3
+    fi
+    exit 0
 fi
 [ "$#" -eq 1 ] || exit 2
 if ! command -v sg_applied >/dev/null 2>&1; then

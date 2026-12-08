@@ -233,6 +233,7 @@ def test_root(temp):
     (base / "lib").mkdir()
     copy_shell_script(ROOT / "nemesis/package/bin/hmg-seogaemo-root", base / "bin/hmg-seogaemo-root")
     copy_shell_script(ROOT / "nemesis/package/lib/common.sh", base / "lib/common.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     (base / "modules.list").write_text("a\nb\nc\n")
     (base / "modules.graph").write_text(
         "a\tdepends=\texcludes=c\n"
@@ -327,6 +328,7 @@ def test_automatic_intent_lock(temp):
         dispatcher.write_text(dispatcher.read_text().replace('umask 077', '''umask 077
 sleep() { : > "$SG_DATA_ROOT/queued"; /bin/sleep 1; }''', 1))
         copy_shell_script(ROOT / 'nemesis/package/lib/common.sh', base / 'lib/common.sh')
+        copy_shell_script(ROOT / 'nemesis/package/lib/lock.sh', base / 'lib/lock.sh')
         (base / 'modules.list').write_text('example\n')
         (base / 'modules.graph').write_text('example\tdepends=\texcludes=\n')
         (base / 'modules/example.properties').write_text('id=example\n')
@@ -463,10 +465,11 @@ sg_revert_all
     assert all(len(row.split("\t")) == 7 for row in rows)
     assert (base / "data/ledger/before").is_dir()
     assert (base / "data/ledger/after").is_dir()
-    assert (base / "remounts").read_text().splitlines() == ["remount rw", "remount ro"]
+    assert (base / "remounts").read_text().splitlines() == ["remount rw --bypass-livepatch", "remount ro"]
     export_root = base / "hmg-seogaemo-export"
     (base / "lib").mkdir(exist_ok=True)
     copy_shell_script(ROOT / "nemesis/package/lib/common.sh", base / "lib/common.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     copy_shell_script(ROOT / "nemesis/package/lib/diagnostics.sh", base / "lib/diagnostics.sh")
     export_root.mkdir(mode=0o700)
     env["SG_EXPORT_ROOT"] = str(export_root)
@@ -717,6 +720,7 @@ def test_reconcile(temp):
     copy_shell_script(ROOT / "nemesis/package/svc/reconcile.sh", base / "svc/reconcile.sh")
     copy_shell_script(ROOT / "nemesis/package/scripts/preuninstall.sh", base / "scripts/preuninstall.sh")
     copy_shell_script(ROOT / "nemesis/package/lib/common.sh", base / "lib/common.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     (base / "modules.list").write_text("a\nb\n")
     state = base / "state"
     (state / "desired").mkdir(parents=True)
@@ -783,6 +787,7 @@ def test_watch_dispatch(temp):
     for folder in ("bin", "svc", "modules", "lib"):
         (base / folder).mkdir(parents=True)
     copy_shell_script(ROOT / "nemesis/package/lib/common.sh", base / "lib/common.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     # Newer mksh has a sleep builtin, so PATH alone cannot intercept it.
     script(base / "svc/watcher.sh",
            f'sleep() {{ "{base / "fake/sleep"}" "$@"; }}\n' +
@@ -948,6 +953,7 @@ def test_usb_watch_dispatch(temp):
                    "state/stock", "usb", "net"):
         (base / folder).mkdir(parents=True, exist_ok=True)
     copy_shell_script(ROOT / "nemesis/package/lib/common.sh", base / "lib/common.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     script(base / "svc/watcher.sh",
            f'sleep() {{ "{base / "fake/sleep"}" "$@"; }}\n' +
            (ROOT / "nemesis/package/svc/watcher.sh").read_text())
@@ -1664,6 +1670,8 @@ def test_zygote_and_dex(temp):
              target / "system/bin/app_process.hmg-seogaemo-stock",
              target / "system/lib/libhmg_seogaemo_wireless_hook.so",
              target / "system/framework/hmg-seogaemo-wireless-hook.jar"]
+    declared = paths + [target / "system/bin/app_process.real",
+                        target / "system/bin/hmg-seogaemo-app_process"]
     guards = [state / name for name in ("enable", "enabled", "starts", "disable")]
     paths[0].write_bytes(b"stock-executable")
     paths[0].chmod(0o755)
@@ -1672,7 +1680,7 @@ def test_zygote_and_dex(temp):
     (payload / "jar").write_bytes(b"jar")
     for source in payload.iterdir():
         source.chmod(0o644)
-    manifest.write_text("owns_props=\nowns_files=" + ",".join(map(str, paths + guards)) +
+    manifest.write_text("owns_props=\nowns_files=" + ",".join(map(str, declared + guards)) +
                         "\nservices=\n")
     live = base / "live"
     (live / "ro.build.product").write_text("NEEV.KOR.260902")
@@ -1876,6 +1884,8 @@ def test_zygote_foreign(temp):
              target / "system/bin/app_process.hmg-seogaemo-stock",
              target / "system/lib/libhmg_seogaemo_wireless_hook.so",
              target / "system/framework/hmg-seogaemo-wireless-hook.jar"]
+    declared = paths + [target / "system/bin/app_process.real",
+                        target / "system/bin/hmg-seogaemo-app_process"]
     guards = [state / name for name in ("enable", "enabled", "starts", "disable")]
     paths[0].write_bytes(b"stock-executable")
     paths[0].chmod(0o755)
@@ -1886,7 +1896,7 @@ def test_zygote_foreign(temp):
     def write_manifest(known=True, owner=True):
         text = "owns_props=\nservices=\n"
         if owner:
-            text += "owns_files=" + ",".join(map(str, paths + guards)) + "\n"
+            text += "owns_files=" + ",".join(map(str, declared + guards)) + "\n"
         if known:
             text += f"known_stock.1=NEEV.KOR.*.260902:/system/bin/app_process:{stock_md5}\n"
         manifest.write_text(text)
@@ -2063,6 +2073,7 @@ def test_update_signal(temp):
     for folder in (package_root / "core", package_root / "lib", package_root / "app", incoming / "payload", fake):
         folder.mkdir(parents=True)
     shutil.copy(ROOT / "nemesis/package/lib/common.sh", package_root / "lib/common.sh")
+    shutil.copy(ROOT / "nemesis/package/lib/lock.sh", package_root / "lib/lock.sh")
     (package_root / "NEMESIS.data").write_text("package-version=0.1.0\n")
     (package_root / "app/hmg-seogaemo.apk").write_bytes(b"apk")
     updater = (ROOT / "nemesis/package/core/update.sh").read_text()
@@ -2324,7 +2335,7 @@ sg_owned_dirs_prune /system/etc/hmg-seogaemo/m/recipes /system/etc/hmg-seogaemo/
     assert [r.split("\t")[1:4] for r in rows] == [
         ["prune", "directory_prune", "/system/etc/hmg-seogaemo/m/recipes"],
         ["prune", "directory_prune", "/system/etc/hmg-seogaemo/m"]], rows
-    assert (base / "remounts").read_text().splitlines() == ["remount rw", "remount ro"] * 2
+    assert (base / "remounts").read_text().splitlines() == ["remount rw --bypass-livepatch", "remount ro"] * 2
 
 
 def test_ro_holders(temp):
@@ -2372,6 +2383,182 @@ sg_remount_ro
     assert (base / "data/system-rw.log").read_text().count("== ") == 2
 
 
+def test_zygote_livepatch_chain(temp):
+    """Our host installs behind NEMESIS's LivePatch wrapper and restores exact bytes."""
+    import hashlib
+    base = temp / "livepatch"
+    state = base / "data/nemesis/backup/hmg-seogaemo/modules/core-hook"
+    target = base / "target"
+    payload = base / "payload"
+    manifest = base / "modules/core-hook.properties"
+    for folder in (state, target / "system/bin", target / "system/lib", target / "system/framework",
+                   payload, manifest.parent, base / "fake", base / "live"):
+        folder.mkdir(parents=True, exist_ok=True)
+    app = target / "system/bin/app_process"
+    real = target / "system/bin/app_process.real"
+    host = target / "system/bin/hmg-seogaemo-app_process"
+    stock = target / "system/bin/app_process.hmg-seogaemo-stock"
+    lib = target / "system/lib/libhmg_seogaemo_hook.so"
+    jar = target / "system/framework/hmg-seogaemo-hook.jar"
+    guards = [state / name for name in ("enable", "enabled", "starts", "disable")]
+    stock_bytes = b'#!/bin/sh\necho stock >> "$CHAIN_LOG"\necho chain-ok\n'
+    real.write_bytes(stock_bytes)
+    real.chmod(0o755)
+    stock_md5 = hashlib.md5(stock_bytes).hexdigest()
+    wrapper = f'#!/system/bin/sh\n# NEMESIS LivePatch: apply patches before the zygote starts.\nexec {real} "$@"\n'
+    app.write_text(wrapper)
+    app.chmod(0o755)
+    host_script = f'#!/bin/sh\necho host >> "$CHAIN_LOG"\nexec {stock} "$@"\n'.encode()
+    (payload / "wrapper").write_bytes(host_script)
+    (payload / "wrapper").chmod(0o755)
+    (payload / "loader").write_bytes(b"loader")
+    (payload / "jar").write_bytes(b"jar")
+    declared = [app, real, host, stock, lib, jar]
+    manifest.write_text("owns_props=\nowns_files=" + ",".join(map(str, declared + guards)) + "\n"
+                        f"known_stock.1=NEEV.KOR.*.260902:/system/bin/app_process:{stock_md5}\n"
+                        "services=\n")
+    (base / "live/ro.build.product").write_text("NEEV.KOR.0000.V039.001.260902")
+    fake = base / "fake"
+    script(fake / "getprop", 'cat "$FAKE_LIVE/$1" 2>/dev/null || true\n')
+    fake_ownership(fake)
+    boot_id = base / "boot-id"
+    boot_id.write_text("test-boot")
+    env = dict(os.environ, PATH=str(fake) + ":" + os.environ["PATH"],
+               SG_DATA_ROOT=str(base / "data/nemesis/backup/hmg-seogaemo"),
+               SG_TARGET_ROOT=str(target), HMG_SEOGAEMO_STATE=str(state),
+               HMG_SEOGAEMO_BASE=str(base), HMG_SEOGAEMO_MODULE_DIR=str(payload),
+               FAKE_OWNERS=str(base / "owners.json"), FAKE_LIVE=str(base / "live"),
+               SG_BOOT_ID_FILE=str(boot_id), SG_ZYGOTE_LIB="libhmg_seogaemo_hook.so",
+               SG_ZYGOTE_JAR="hmg-seogaemo-hook.jar")
+    common = ROOT / "nemesis/package/lib/common.sh"
+    runner = base / "runner"
+    script(runner, f'. "{common}"\nsg_zygote_install wrapper loader jar\n')
+    run(runner, env=env)
+    assert app.read_text() == wrapper, "NEMESIS entry point changed"
+    assert real.read_text().startswith("#!/system/bin/sh")
+    assert str(host) in real.read_text()
+    assert host.read_bytes() == host_script and host.stat().st_mode & 0o777 == 0o755
+    assert stock.read_bytes() == stock_bytes
+    assert lib.read_bytes() == b"loader" and jar.read_bytes() == b"jar"
+    # Both wrappers run: NEMESIS's script -> .real hand-over -> our host -> stock.
+    link_bytes = real.read_bytes()
+    real.write_text(real.read_text().replace("/system/bin/sh", SHELL, 1))
+    chain = base / "chain"
+    result = subprocess.run([SHELL, str(app)], env=dict(env, CHAIN_LOG=str(chain)),
+                            capture_output=True, text=True)
+    assert result.returncode == 0 and "chain-ok" in result.stdout, (result.stdout, result.stderr)
+    assert chain.read_text().splitlines() == ["host", "stock"], chain.read_text()
+    real.write_bytes(link_bytes)
+    # A repeated enable is idempotent.
+    before = (app.read_bytes(), real.read_bytes(), host.read_bytes(), stock.read_bytes())
+    run(runner, env=env)
+    assert (app.read_bytes(), real.read_bytes(), host.read_bytes(), stock.read_bytes()) == before
+    # Disable restores the exact .real bytes and removes our files; NEMESIS stays in front.
+    script(runner, f'. "{common}"\nsg_revert_all\n')
+    run(runner, env=env)
+    assert app.read_text() == wrapper and real.read_bytes() == stock_bytes
+    assert not host.exists() and not stock.exists() and not lib.exists() and not jar.exists()
+    assert not any(guard.exists() for guard in guards)
+    # Enable/disable again stays exact.
+    script(runner, f'. "{common}"\nsg_zygote_install wrapper loader jar\nsg_revert_all\n')
+    run(runner, env=env)
+    assert app.read_text() == wrapper and real.read_bytes() == stock_bytes and not host.exists()
+    # Any other .real bytes are drift, not stock.
+    real.write_text("foreign\n")
+    script(runner, f'. "{common}"\nsg_zygote_foreign\n')
+    result = run(runner, env=env, ok=False)
+    assert result.returncode == 3 and "app_process is not the known stock build" in result.stdout
+    real.unlink()
+    # NEMESIS installed after us: our applied wrapper is adopted as .real, app_process untouched.
+    app.write_bytes(stock_bytes)
+    app.chmod(0o755)
+    script(runner, f'. "{common}"\nsg_zygote_install wrapper loader jar\n')
+    run(runner, env=env)
+    assert app.read_bytes() == host_script and stock.read_bytes() == stock_bytes
+    app.write_text(wrapper)
+    real.write_bytes(host_script)
+    script(runner, f'. "{common}"\nsg_zygote_install wrapper loader jar\n')
+    run(runner, env=env)
+    assert app.read_text() == wrapper and stock.read_bytes() == stock_bytes
+    assert real.read_text().startswith("#!/system/bin/sh") and host.read_bytes() == host_script
+    ledger = (base / "data/nemesis/backup/hmg-seogaemo/ledger/ledger.tsv").read_text()
+    assert "zygote_adopt" in ledger
+    script(runner, f'. "{common}"\nsg_revert_all\n')
+    run(runner, env=env)
+    assert app.read_text() == wrapper and real.read_bytes() == stock_bytes and not host.exists()
+
+
+def test_operation_lock(temp):
+    """A dead, reused or blank lock owner never wedges the next operation."""
+    base = temp / "lock"
+    proc = base / "proc/current"
+    proc.mkdir(parents=True)
+    (proc / "stat").write_text("123 (sh) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 77\n")
+    start = 77
+    lock = base / "operation.lock"
+    runner = base / "runner"
+    script(runner, f'''
+set -eu
+. "{ROOT / 'nemesis/package/lib/lock.sh'}"
+lock={lock}
+mkdir -p "$SG_PROC_ROOT/$$"
+cp "$SG_PROC_ROOT/current/stat" "$SG_PROC_ROOT/$$/stat"
+# A live owner with the same start time stays busy.
+mkdir "$lock"; echo "$$ {start}" > "$lock/pid"
+if sg_lock_acquire "$lock" 1; then exit 1; fi
+rm -rf "$lock"
+# A reused pid (different start time) is evicted.
+mkdir "$lock"; echo "$$ 999" > "$lock/pid"
+sg_lock_acquire "$lock" 3
+echo "$$ {start}" > "$lock/pid"
+sg_lock_release "$lock"
+[ ! -e "$lock" ]
+# A dead pid is evicted.
+mkdir "$lock"; echo "999999 0" > "$lock/pid"
+sg_lock_acquire "$lock" 3
+sg_lock_release "$lock"
+[ ! -e "$lock" ]
+# An owner that died between mkdir and its pid write is evicted after a bounded wait.
+mkdir "$lock"
+sg_lock_acquire "$lock" 4
+sg_lock_release "$lock"
+[ ! -e "$lock" ]
+# Release never removes another process's lock.
+mkdir "$lock"; echo "1 0" > "$lock/pid"
+sg_lock_release "$lock"
+[ -f "$lock/pid" ]
+rm -rf "$lock"
+''')
+    env = dict(os.environ, SG_PROC_ROOT=str(base / "proc"), SG_LOCK_DELAY="0")
+    run(runner, env=env)
+
+
+def test_remount_livepatch_bypass(temp):
+    """1.2+ packages ask LivePatch to step its farms aside, with a 1.16 fallback."""
+    base = temp / "remount-livepatch"
+    (base / "state").mkdir(parents=True)
+    fake = base / "fake"
+    fake.mkdir()
+    script(fake / "nemesis", '''
+echo "$*" >> "$FAKE_REMOUNTS"
+case "${FAKE_BYPASS:-}" in
+    ok) [ "${3:-}" = --bypass-livepatch ] ;;
+    fail) [ "${3:-}" != --bypass-livepatch ] ;;
+    *) exit 1 ;;
+esac
+''')
+    runner = base / "runner"
+    script(runner, f'. "{ROOT / "nemesis/package/lib/common.sh"}"\nsg_remount rw\n')
+    calls = base / "calls"
+    env = dict(os.environ, PATH=str(fake) + ":" + os.environ["PATH"],
+               HMG_SEOGAEMO_STATE=str(base / "state"), FAKE_REMOUNTS=str(calls))
+    run(runner, env=dict(env, FAKE_BYPASS="fail"))
+    assert calls.read_text().splitlines() == ["remount rw --bypass-livepatch", "remount rw"]
+    calls.write_text("")
+    run(runner, env=dict(env, FAKE_BYPASS="ok"))
+    assert calls.read_text().splitlines() == ["remount rw --bypass-livepatch"]
+
+
 run_tests([
     test_toolbox_md5,
     test_file_key_failures,
@@ -2391,7 +2578,10 @@ run_tests([
     test_lint,
     test_module_build_hook,
     test_zygote_and_dex,
+    test_zygote_livepatch_chain,
     test_zygote_foreign,
+    test_operation_lock,
+    test_remount_livepatch_bypass,
     test_remount_ro_busy,
     test_system_directory_mode,
     test_stray_temporaries,
