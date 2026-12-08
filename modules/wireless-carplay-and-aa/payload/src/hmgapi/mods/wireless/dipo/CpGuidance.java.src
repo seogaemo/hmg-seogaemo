@@ -60,7 +60,6 @@ final class CpGuidance {
         return any && edge != null && edge.status == 0;
     }
 
-    /** {DisplayType, direction}, or null when the available geometry is ambiguous. */
     /** 1 right, -1 left: the exit angle's side, else the side traffic keeps to (left in left-hand traffic). */
     static int exitSide(int side, int exit) {
         int a = ((exit % 360) + 360) % 360;
@@ -69,6 +68,7 @@ final class CpGuidance {
         return side == 1 ? -1 : 1;
     }
 
+    /** {DisplayType, direction}, or null when the available geometry is ambiguous. */
     static int[] stock(CpTurns.Maneuver m, CpLaneDecoder.Info lanes) {
         if (m.hasExit && (m.exit < -180 || m.exit > 180)) return null;
         int t = m.type, a = m.hasExit ? direction(m.exit) : -1;
