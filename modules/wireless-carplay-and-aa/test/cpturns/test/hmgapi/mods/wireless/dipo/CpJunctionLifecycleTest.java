@@ -84,13 +84,14 @@ public final class CpJunctionLifecycleTest {
         // A generic ramp lacks a route side: only its matching recommended lanes supply it.
         setup(8,0);
         turns.routeGuidance(msg(0,U16,i(1),1,ENUM,i(1),10,U32,i(500),13,U16,i(0),16,U16,i(7),18,9,i(1)));
-        require(pictures() == 0, "unknown ramp side waits for geometry");
+        require(pictures() == 1, "the component's only cached window serves a different current index");
         CpLaneDecoder.Lane[] lanes = {
             new CpLaneDecoder.Lane(0,0,new int[] {0},1000),
             new CpLaneDecoder.Lane(1,2,new int[] {0,45},45)
         };
+        cluster.calls.clear();
         turns.rawLanes(new CpLaneDecoder.Info(1,6,lanes,0));
-        require(pictures() == 0, "stale lane index cannot select picture");
+        require(pictures() == 0, "two candidates without a match cannot select a picture");
         turns.rawLanes(new CpLaneDecoder.Info(2,7,lanes,0));
         require(pictures() == 0, "other component cannot select picture");
         turns.rawLanes(new CpLaneDecoder.Info(1,7,lanes,0));

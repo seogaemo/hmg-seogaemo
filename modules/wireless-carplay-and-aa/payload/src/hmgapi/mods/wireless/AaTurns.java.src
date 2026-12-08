@@ -45,6 +45,13 @@ final class AaTurns {
     static final int EV_DEST_NAME = 32, EV_DUMP = 33, EV_LANES = 34, EV_AHEAD = 64, EV_AHEAD_END = 67;
     static final int FLAG_TRIP = 0x100, FLAG_AHEAD = 0x200, FLAG_POINT = 0x800;
     static final byte HUD_LIST = (byte) 0xF2, LANES = (byte) 0xF1;
+    /** Android Auto's rerouting status; the cluster's "Recalculating..." type; how long a reroute runs before it shows */
+    static final int STATUS_REROUTING = 3, TYPE_RECALCULATING = 10;
+    static final long REROUTE_SHOW_MS = 1000;
+    /** the car's clockwise (left-hand traffic) roundabout icons: the counterclockwise 96..107 + 96 */
+    static final int ROUNDABOUT_CW = 96;
+    /** the car's destination icons: ahead, on the right, on the left */
+    static final int DEST_AHEAD = 112, DEST_RIGHT = 113, DEST_LEFT = 114;
 
     final Context context;
     final Cluster cluster;
@@ -128,11 +135,16 @@ final class AaTurns {
     boolean navLive;
     /** metres to the next turn, -1 until a distance for this turn came */
     int meters = -1;
-    /** the phone is rerouting: the cluster shows RECALC_ROUTE 10 until a turn, active status or REROUTE_HOLD distances */
-    boolean rerouting;
-    int rerouteHeld;
-    /** distance updates (about one a second) held while rerouting before the turn shows again */
-    static final int REROUTE_HOLD = 5;
+    /**
+     * The roundabout being guided through: the exit icon and direction its
+     * ROUNDABOUT_ENTER_AND_EXIT gave, kept for the ROUNDABOUT_EXIT Android Auto sends once the
+     * car is in it (with no side and no angle). -1: none.
+     */
+    int roundaboutType = -1, roundaboutDir;
+    /** tbt_standard: send the car's own turn format near a maneuver (AaGuidance), or only its icons */
+    boolean standardTurns = true;
+    /** a reroute is going on; "Recalculating..." is up (standard turns only) */
+    boolean rerouting, rerouteShown;
     /** the approach bar sent last (0..100), -1 when off */
     int approachBar = -1;
     // destination and the remaining trip
@@ -205,6 +217,11 @@ final class AaTurns {
             aheadOk[k] = false;
             return;
         }
+        if (rerouting) {   // the new route's first turn
+            rerouting = false;
+            rerouteShown = false;
+            handler.removeCallbacks(rerouteShow);
+        }
         hudFresh = false;
         nativeFocus = false;
         boolean first = road == null;
@@ -212,12 +229,12 @@ final class AaTurns {
         boolean changed = ev != event || side != turnSide || angle != turnAngle || !String.valueOf(str).equals(String.valueOf(road));
         if (changed) meters = -1;
         traceTurn(str, side, ev, angle, changed);
-        rerouting = false;
         event = ev;
         road = str;
         turnSide = side;
         turnAngle = angle;
         turnNumber = number;
+        if (!isRoundabout(ev)) roundaboutType = -1;
         switch (ev) {
             case DEPART:
                 if (first) {
@@ -249,7 +266,8 @@ final class AaTurns {
                 displayType = 3;
                 break;
             case UNKNOWN:
-                displayType = 64;
+                displayType = 65;   // straight: 64 is the cluster's spinner
+                direction = 0;
                 break;
             default:
                 return;   // ROUNDABOUT_ENTER, FERRY_TRAIN: not for the cluster
@@ -282,27 +300,22 @@ final class AaTurns {
         }
         setDistance(meters, e3, unitFlags);
         setTurnType(event, turnSide);
-        // never stuck on RECALC_ROUTE when the phone skips the active status and keeps the same turn
-        if (rerouting && ++rerouteHeld >= REROUTE_HOLD) rerouting = false;
         sendTurn();
     }
 
     void status(int s) {
         touch(K_STATUS);
-        if ((s == 1 || s == 3) && !navLive) { traceLeft = TRACE_LINES; traceExtra = 0; }
+        if ((s == 1 || s == STATUS_REROUTING) && !navLive) { traceLeft = TRACE_LINES; traceExtra = 0; }
         trace("status " + s, true);
-        if (s == 1 || s == 3) {   // active, rerouting
+        if (s == 1 || s == STATUS_REROUTING) {   // active, rerouting
             navLive = true;
             lost = false;
             startBeat();
-            if (s == 1) {
-                rerouting = false;
+            if (s == STATUS_REROUTING) {
+                reroute();
+            } else {
+                if (rerouting) endReroute();
                 if (lastLane != null) showLanes();
-            } else if (!rerouting) {
-                rerouting = true;
-                rerouteHeld = 0;
-                setApproach(-1);
-                cluster.tbtInfo(10, 0, 0f, 0f, 0, 0, 0, 0, 0);
             }
             return;
         }
@@ -310,12 +323,47 @@ final class AaTurns {
         clear();
     }
 
+    /**
+     * Android Auto is rerouting (status 3). With the car's own format, a reroute still going
+     * after REROUTE_SHOW_MS shows the cluster's "Recalculating..." (type 10), as on the Creta
+     * Electric; a short one leaves the turn as it is. Cleared by the new route's first turn or
+     * the end of the reroute.
+     */
+    void reroute() {
+        if (!standardTurns || rerouting) return;
+        rerouting = true;
+        setApproach(-1);
+        handler.removeCallbacks(rerouteShow);
+        handler.postDelayed(rerouteShow, REROUTE_SHOW_MS);
+    }
+
+    final Runnable rerouteShow = new Runnable() {
+        @Override
+        public void run() {
+            if (!rerouting || !navLive) return;
+            rerouteShown = true;
+            cluster.tbtInfo(TYPE_RECALCULATING, 65535, 0f, 0f, -3, 0, 15, 0, -1);
+        }
+    };
+
+    /** The reroute is over: the turn goes back up if "Recalculating..." replaced it. */
+    void endReroute() {
+        boolean shown = rerouteShown;
+        rerouting = false;
+        rerouteShown = false;
+        handler.removeCallbacks(rerouteShow);
+        if (shown && road != null) sendTurn();
+    }
+
     /** The route is over (or taken to be): stop the timers, clear the turn, the remaining trip, the destination and the HUD. */
     private void clear() {
         handler.removeCallbacks(tick);
         handler.removeCallbacks(beat);
+        handler.removeCallbacks(rerouteShow);
         beating = false;
         rerouting = false;
+        rerouteShown = false;
+        roundaboutType = -1;
         destName = null;
         navLive = false;
         tripMeters = -1;
@@ -338,7 +386,10 @@ final class AaTurns {
         meters = -1;
         displayType = 0;
         direction = 0;
+        roundaboutType = -1;
         rerouting = false;
+        rerouteShown = false;
+        handler.removeCallbacks(rerouteShow);
         setApproach(-1);
         if (lastLane != null || laneDist != null) {
             forgetLanes();
@@ -472,15 +523,15 @@ final class AaTurns {
     // ---- the next turn
 
     void sendTurn() {
-        if (!navLive || rerouting) return;
+        if (!navLive || rerouteShown) return;   // "Recalculating..." stays until the new route's turn
         int bar = 32, barErr = 0;
         int[] stock = null;
         if (distance < 0f) {
             bar = 254;
             barErr = -2;
             if (displayType < 64) displayType = 2;
-        } else if (AaGuidance.approach(event, meters)) {
-            stock = AaGuidance.stock(event, turnSide, turnAngle);
+        } else if (standardTurns && AaGuidance.approach(event, meters)) {
+            stock = AaGuidance.stock(event, turnSide, turnAngle, clockwiseIcon(displayType), direction);
         }
         lastSendAt = now();
         if (stock == null) {
@@ -628,8 +679,8 @@ final class AaTurns {
                 direction = 0;
             }
         } else if (ev == FORK) {
-            if (side == RIGHT) displayType = 173;
-            else if (side == LEFT) displayType = 174;
+            // no side: the plain one (otherwise the last maneuver's icon stayed on)
+            displayType = side == RIGHT ? 173 : side == LEFT ? 174 : 172;
             direction = 0;
         } else if (ev == FERRY_BOAT) {
             displayType = 176;
@@ -637,28 +688,69 @@ final class AaTurns {
         }
     }
 
-    /** Roundabouts: the exit's angle picks the icon (the cluster draws them for right-hand traffic). */
+    /**
+     * Roundabouts: the exit's angle picks the icon, from the clockwise set when Android Auto marks
+     * the roundabout LEFT (left-hand traffic). Once the car is in the roundabout, Android Auto
+     * sends ROUNDABOUT_EXIT, usually with no side and no angle: the exit its
+     * ROUNDABOUT_ENTER_AND_EXIT gave stays on until the next maneuver. Never type 64 ("no
+     * direction"): the cluster draws its loading spinner for it; straight (65) where there's no
+     * exit to show.
+     */
     void setRoundaboutType(int ev, int side, int a) {
         if (ev == ROUNDABOUT_EXIT) {
-            if (side == RIGHT) {
-                displayType = 32;
-            } else if (side == LEFT) {
-                displayType = 33;
+            // with or without a side: Android Auto's side doesn't say which way the roundabout
+            // goes (issue #19: a US roundabout marked LEFT, drawn clockwise as 33)
+            if (roundaboutType >= 0) {
+                displayType = roundaboutType;
+                direction = roundaboutDir;
             } else {
-                displayType = 64;
-                direction = 0;
+                int[] r = roundabout(a, side == LEFT);
+                displayType = r[0];
+                direction = r[1];
             }
             return;
         }
-        if (a == 180) { displayType = 96; direction = 0; }
-        else if (a >= 135 && a < 180) { displayType = 97; direction = 45; }
-        else if (a >= 90 && a < 135) { displayType = 99; direction = 90; }
-        else if (a >= 45 && a < 90) { displayType = 100; direction = 135; }
-        else if ((a >= 0 && a < 45) || (a > 315 && a <= 360)) { displayType = 102; direction = 180; }
-        else if (a > 270 && a <= 315) { displayType = 103; direction = 225; }
-        else if (a > 225 && a <= 270) { displayType = 105; direction = 270; }
-        else if (a > 180 && a <= 225) { displayType = 106; direction = 315; }
-        else { displayType = 64; direction = 0; }
+        int[] r = roundabout(a, side == LEFT);
+        displayType = r[0];
+        direction = r[1];
+        roundaboutType = r[0] == 65 ? -1 : r[0];
+        roundaboutDir = r[1];
+    }
+
+    /** The car's clockwise (left-hand traffic) roundabout icons, 192-203: the counterclockwise 96-107 + 96. */
+    static boolean clockwiseIcon(int type) {
+        return type >= 96 + ROUNDABOUT_CW && type <= 107 + ROUNDABOUT_CW;
+    }
+
+    /**
+     * {icon, direction} for a roundabout exit at Android Auto's turn angle a; straight (65) without one.
+     * The icons are the ones the car's own navigation uses, one per 45 degrees: 96 97 99 100 102
+     * 104 105 107. Never 103 or 106: the car doesn't use them, and the Creta Electric's sweep saw
+     * 106's left-hand traffic twin (0xca) draw the loading spinner.
+     */
+    static int[] roundabout(int a) {
+        if (a == 180) return new int[] { 96, 0 };
+        if (a >= 135 && a < 180) return new int[] { 97, 45 };
+        if (a >= 90 && a < 135) return new int[] { 99, 90 };
+        if (a >= 45 && a < 90) return new int[] { 100, 135 };
+        if ((a >= 0 && a < 45) || (a > 315 && a <= 360)) return new int[] { 102, 180 };
+        if (a > 270 && a <= 315) return new int[] { 104, 225 };
+        if (a > 225 && a <= 270) return new int[] { 105, 270 };
+        if (a > 180 && a <= 225) return new int[] { 107, 315 };
+        return new int[] { 65, 0 };
+    }
+
+    /**
+     * The same for a roundabout Android Auto marks clockwise (side LEFT: left-hand traffic).
+     * The car's clockwise icons are its counterclockwise ones + 96 (0xc0..0xcb: its navigation
+     * pairs 96/192 ... 107/203), and the direction is mirrored (360 - it), as measured on the
+     * left-hand traffic Creta Electric. Its 315 degree exit, 0xcb, is there too; 0xca drew the
+     * spinner.
+     */
+    static int[] roundabout(int a, boolean clockwise) {
+        int[] r = roundabout(a);
+        if (!clockwise || r[0] == 65) return r;
+        return new int[] { r[0] + ROUNDABOUT_CW, (360 - r[1]) % 360 };
     }
 
     // ---- HUD
@@ -669,7 +761,7 @@ final class AaTurns {
         if (type < 64) return;
         int next = 0;
         if (aheadOk[0]) {
-            next = aheadType(aheadEv[0], aheadSide[0]);
+            next = aheadType(aheadEv[0], aheadSide[0], aheadAng[0]);
             hudFresh = true;
         } else if (hudFresh) {
             next = hudNext;
@@ -682,7 +774,7 @@ final class AaTurns {
         } catch (java.io.UnsupportedEncodingException e) {
             return;
         }
-        int n = Math.min(name.length, 78);
+        int n = utf16Prefix(name, Math.min(name.length, 78));
         byte[] f = new byte[n + 5];
         f[0] = HUD_LIST;
         f[1] = (byte) (next != 0 ? 2 : 1);
@@ -867,17 +959,45 @@ final class AaTurns {
         return -1;
     }
 
+    /**
+     * At most limit bytes of a UTF-16LE string without splitting a surrogate pair (an emoji's
+     * halves would reach the HUD as a replacement character). limit is even; a high surrogate
+     * at the end is dropped whole.
+     */
+    static int utf16Prefix(byte[] name, int limit) {
+        int n = Math.min(name.length, limit) & ~1;
+        if (n >= 2 && n < name.length) {
+            int unit = (name[n - 2] & 0xff) | (name[n - 1] & 0xff) << 8;
+            if (unit >= 0xD800 && unit <= 0xDBFF) n -= 2;   // high surrogate: its low half is cut
+        }
+        return n;
+    }
+
     // ---- the turns ahead (cluster turn list)
 
-    static int aheadType(int ev, int side) {
+    /**
+     * A turn ahead's icon: the same as the next turn's (setTurnType, setRampType,
+     * setRoundaboutType), destinations as their icons, straight (65) for the rest. Never 64:
+     * the cluster draws its card from this list far from a turn, and 64 is its spinner.
+     */
+    static int aheadType(int ev, int side, int angle) {
+        boolean r = side == RIGHT, l = side == LEFT;
         switch (ev) {
-            case STRAIGHT: case MERGE: return 65;
-            case SLIGHT_TURN: return side == RIGHT ? 66 : side == LEFT ? 71 : 64;
-            case TURN: return side == RIGHT ? 67 : side == LEFT ? 70 : 64;
-            case SHARP_TURN: return side == RIGHT ? 68 : side == LEFT ? 69 : 64;
-            case U_TURN: return side == RIGHT ? 73 : 72;
-            default: return 64;
+            case ROUNDABOUT_ENTER: case ROUNDABOUT_EXIT: case ROUNDABOUT_ENTER_AND_EXIT: return roundabout(angle, l)[0];
+            case SLIGHT_TURN: return r ? 66 : l ? 71 : 65;
+            case TURN: case NAME_CHANGE: return r ? 67 : l ? 70 : 65;
+            case SHARP_TURN: return r ? 68 : l ? 69 : 65;
+            case U_TURN: return r ? 73 : 72;
+            case ON_RAMP: case FORK: return r ? 173 : l ? 174 : 172;
+            case OFF_RAMP: return r ? 81 : l ? 82 : 86;
+            case FERRY_BOAT: case FERRY_TRAIN: return 176;
+            case DESTINATION: return r ? DEST_RIGHT : l ? DEST_LEFT : DEST_AHEAD;
+            default: return 65;   // straight, merge, depart, unknown
         }
+    }
+
+    static boolean isRoundabout(int ev) {
+        return ev == ROUNDABOUT_ENTER || ev == ROUNDABOUT_EXIT || ev == ROUNDABOUT_ENTER_AND_EXIT;
     }
 
     void sendAhead(int n) {
@@ -890,8 +1010,8 @@ final class AaTurns {
         for (int k = 0; k < n && i < count; k++) {
             if (!aheadOk[k]) continue;
             Cluster.Turn t = new Cluster.Turn();
-            t.type = aheadType(aheadEv[k], aheadSide[k]);
-            t.direction = Math.max(aheadAng[k], 0);
+            t.type = aheadType(aheadEv[k], aheadSide[k], aheadAng[k]);
+            t.direction = isRoundabout(aheadEv[k]) ? roundabout(aheadAng[k], aheadSide[k] == LEFT)[1] : Math.max(aheadAng[k], 0);
             t.traffic = 0;
             t.no = i + 1;
             t.name = aheadName[k] == null ? "" : aheadName[k];
@@ -918,7 +1038,7 @@ final class AaTurns {
         }
         cluster.turnList(list);
         if (aheadOk[0]) {
-            hudNext = aheadType(aheadEv[0], aheadSide[0]);
+            hudNext = aheadType(aheadEv[0], aheadSide[0], aheadAng[0]);
             hudFresh = true;
         }
         for (int k = 0; k < 3; k++) aheadOk[k] = false;

@@ -57,6 +57,22 @@ final class CpTurns {
     byte[] lastHud;
     long hudAt;
     static final long HUD_RESEND_MS = 2000L;
+    /** tbt_standard: the car's own turn format near a maneuver (CpGuidance) instead of the bare icon */
+    boolean standardTurns = true;
+    /** tbt_side_streets: a TURN near a maneuver carries its intersection's roads (CpJunctions.sideStreets) */
+    boolean sideStreets;
+    /**
+     * What the main display shows: the component, maneuver index and type last sent with an
+     * icon (shownId -1: nothing). A new current maneuver with no icon clears it, so the
+     * previous turn doesn't stay up.
+     */
+    int shownId = -1, shownIndex = -1, shownType = -1;
+    /**
+     * component id -> the current maneuver's index, for a route update that came before that
+     * maneuver's details: when they arrive the turn goes out then, instead of at the next
+     * route update (none comes while the car stands, so a route started parked stayed blank).
+     */
+    final LinkedHashMap<Integer, Integer> waiting = new LinkedHashMap<Integer, Integer>();
     /** the last lane log line, so an unchanged one isn't logged again */
 
     /** diagnostics: per kind, how many were seen and the last "change key" logged */
@@ -240,6 +256,7 @@ final class CpTurns {
                 else m.put(index, new Maneuver(index, id, msg));
                 logManeuver("no ids, applied to known", id, m.get(index));
             }
+            for (Integer id : maneuvers.keySet().toArray(new Integer[0])) arrived(id, index);
             return;
         }
         for (int k = 0; k < ids.length; k++) {
@@ -256,6 +273,18 @@ final class CpTurns {
             }
             logManeuver("ids=" + arr(ids), id, m.get(index));
         }
+        for (int k = 0; k < ids.length; k++) arrived(ids[k], index);
+    }
+
+    /**
+     * A maneuver's details came in: if a route update for that component was waiting for this
+     * maneuver (it was the current one, with no details yet), send the turn now.
+     */
+    void arrived(Integer id, int index) {
+        Integer want = waiting.get(id);
+        if (want == null || want != index) return;
+        waiting.remove(id);
+        turn(id, updates.get(id));
     }
 
     private void logManeuver(String how, int id, Maneuver x) {
@@ -274,12 +303,19 @@ final class CpTurns {
         return ((long) component << 32) | (index & 0xffffffffL);
     }
 
+    private final java.util.HashSet<String> clampLogged = new java.util.HashSet<String>();
+
     void rawLanes(CpLaneDecoder.Info info) {
         long key = laneKey(info.component, info.index);
         laneInfos.remove(key);
         laneInfos.put(key, info);
         while (laneInfos.size() > 16) laneInfos.remove(laneInfos.keySet().iterator().next());
         d("decoded lanes " + info.summary());
+        if (info.clamps != null) {
+            String k = String.valueOf(source) + "|" + info.clamps;
+            if (clampLogged.size() < 32 && clampLogged.add(k))
+                Dipo.log("CarPlay lanes: clamped " + info.clamps + " (source " + source + ")");
+        }
         Update u = updates.get(info.component);
         if (activeId != null && activeId == info.component && u != null) {
             selectLanes(info.component, u);
@@ -287,11 +323,41 @@ final class CpTurns {
         }
     }
 
+    /**
+     * The lane window for a component's current route update: the current maneuver's
+     * LinkedLaneGuidanceInfo (0x5202 p12) when it resolves, then LaneGuidanceCurrentIndex
+     * (0x5201 p16), then the component's only cached window. Never guesses between junctions.
+     * A newer Naver Map sends the linked lane first or moves p16, which used to leave lanes
+     * missing or the previous window up.
+     */
+    private CpLaneDecoder.Info laneFor(int component, Update u) {
+        boolean showing = u != null && u.lanesShown && !(u.count == 0 && u.state <= 0) && u.state != 0;
+        if (!showing) return null;
+        LinkedHashMap<Integer, Maneuver> m = maneuvers.get(component);
+        int[] list = u.list;
+        Maneuver current = m == null || list == null || list.length == 0 ? null : m.get(list[0]);
+        CpLaneDecoder.Info info = null;
+        if (current != null && current.hasLinkedLane) info = laneInfos.get(laneKey(component, current.linkedLane));
+        if (info == null && u.laneIndex >= 0) info = laneInfos.get(laneKey(component, u.laneIndex));
+        if (info == null) {
+            CpLaneDecoder.Info only = null;
+            int count = 0;
+            for (CpLaneDecoder.Info candidate : laneInfos.values()) {
+                if (candidate.component != component) continue;
+                count++;
+                only = candidate;
+            }
+            if (count == 1) info = only;
+        }
+        if (sample("lane-match", component + "|" + u.laneIndex + "|" + showing + "|" + (info != null)
+                + "|linked=" + (current != null && current.hasLinkedLane ? String.valueOf(current.linkedLane) : "-")))
+            d("lane match comp=" + component + " index=" + u.laneIndex + " showing=" + showing + " found=" + (info != null)
+                    + " linked=" + (current != null && current.hasLinkedLane ? String.valueOf(current.linkedLane) : "-"));
+        return info;
+    }
+
     private void selectLanes(int component, Update u) {
-        boolean showing = u.lanesShown && !(u.count == 0 && u.state <= 0) && u.state != 0;
-        CpLaneDecoder.Info info = showing ? laneInfos.get(laneKey(component, u.laneIndex)) : null;
-        if (sample("lane-match", component + "|" + u.laneIndex + "|" + showing + "|" + (info != null)))
-            d("lane match comp=" + component + " index=" + u.laneIndex + " showing=" + showing + " found=" + (info != null));
+        CpLaneDecoder.Info info = laneFor(component, u);
         if (info == null) {
             if (lastLane != null) {
                 byte[] blank = new byte[81]; blank[0] = (byte) 0xf1;
@@ -542,6 +608,10 @@ final class CpTurns {
         for (Update u : updates.values()) {
             if (u != null) u.clear();
         }
+        waiting.clear();
+        // what's shown stays, but no maneuver is the shown one any more
+        shownIndex = -1;
+        shownType = -1;
     }
 
     /** SourceName (item 19) changed: clear the old app's leftovers and have the phone resend */
@@ -572,6 +642,7 @@ final class CpTurns {
             return;
         }
         if (u.state == 0) {
+            waiting.remove(id);
             if (sample("tn-state0", null)) d("turn: comp=" + id + " state 0, HUD cleared");
             stop();
             return;
@@ -610,24 +681,36 @@ final class CpTurns {
             case 4: unit = Cluster.UNIT_FT; break;
             default: unit = Cluster.UNIT_M; break;
         }
-        LinkedHashMap<Integer, Maneuver> m = maneuvers.get(id);
-        Maneuver x = m == null || list == null ? null : m.get(list[0]);
-        if (x == null) {
-            boolean wasApproaching = approachComponent != null;
+        if (list == null || list.length == 0) {
+            waiting.remove(id);
+            // no current maneuver: the AR view and junction belong to the old one
             clearGuidance();
-            // Leave the AR view mid-route with the projection icon; the idle compass is only for stop/disconnect.
-            if (wasApproaching && lastProjection != 0) {
-                cluster.tbtInfo(lastProjection, 0, 0f, dist, 0, 0, unit, 0, 0);
-                clusterTurn = true;
-            }
-            // the maneuver isn't here (yet): what is known still goes out, and the phone is asked to resend
-            if (sample("tn-drop2", u.state + "|" + (m == null) + "|" + (list == null) + "|" + (list == null ? -1 : list[0]))) d("turn without maneuver: comp=" + id + " state=" + u.state + " maneuvers=" + (m == null ? "none" : String.valueOf(m.size())) + " list=" + arr(list) + " (known comps=" + maneuvers.keySet() + ")");
+            // distance, lanes and trip still belong to the route
             sendHudDist(dist, unit);
             sendLaneDist(dist, unit);
             sendTrip(u);
-            askResend("maneuver " + (list == null ? "list" : String.valueOf(list[0])) + " missing");
             return;
         }
+        LinkedHashMap<Integer, Maneuver> m = maneuvers.get(id);
+        Maneuver x = m == null ? null : m.get(list[0]);
+        if (x == null) {
+            // The maneuver's details haven't come: keep the current display and send the turn
+            // when they arrive (arrived()). Trip information is independent of it.
+            waiting.put(id, list[0]);
+            // leave the AR view with the last projection icon; its lease belonged to the old maneuver
+            boolean wasApproaching = approachComponent != null;
+            clearApproach();
+            if (wasApproaching && lastProjection != 0)
+                cluster.tbtInfo(lastProjection, 0, 0f, dist, 0, 0, unit, 0, 0);
+            if (sample("tn-drop2", u.state + "|" + (m == null) + "|" + list[0])) d("turn waiting for maneuver: comp=" + id + " state=" + u.state + " maneuvers=" + (m == null ? "none" : String.valueOf(m.size())) + " list=" + arr(list) + " (known comps=" + maneuvers.keySet() + ")");
+            // distance, lanes and trip are independent of the maneuver's details
+            sendHudDist(dist, unit);
+            sendLaneDist(dist, unit);
+            sendTrip(u);
+            askResend("maneuver " + list[0] + " missing");
+            return;
+        }
+        waiting.remove(id);
         int icon = icon(x.type, x.side, x.junction, x.exit, u.state);
         String kind = matchKind(x.type, x.side, x.junction, x.exit, u.state);
         if (icon == 0) {
@@ -636,15 +719,22 @@ final class CpTurns {
         }
         observeIcon(x, u.state, icon, kind);
         cluster.crossroadName(x.afterRoad);
+        if (icon == 0 || icon == NO_ICON) {
+            clearShown(id, list[0], x.type);
+            return;
+        }
+        shownId = id;
+        shownIndex = list[0];
+        shownType = x.type;
         if (firstTurnLogged == 0) {
             firstTurnLogged = 1;
             essential("first turn() push: rg#" + rgCount + ", " + (System.currentTimeMillis() - firstRgAt) + " ms after the first RouteGuidanceUpdate");
         }
         if (sample("tn", id + "|" + icon + "|" + u.state + "|" + list[0])) d("turn comp=" + id + " state=" + u.state + " index=" + list[0] + " type=" + x.type + " side=" + x.side + " junction=" + x.junction + " exit=" + x.exit + " -> icon " + icon + " dist=" + dist + " unit=" + unit);
         lastProjection = icon;
-        CpLaneDecoder.Info shownLanes = u.lanesShown ? laneInfos.get(laneKey(id, u.laneIndex)) : null;
+        CpLaneDecoder.Info shownLanes = laneFor(id, u);
         int[] stock = u.state == 2 ? CpGuidance.ARRIVED.clone()
-                : CpGuidance.approach(u, x) ? CpGuidance.stock(x, shownLanes) : null;
+                : standardTurns && CpGuidance.approach(u, x) ? CpGuidance.stock(x, shownLanes) : null;
         if (stock == null || u.state == 2) clearApproach();
         else {
             if (approachComponent != null && (!approachComponent.equals(id) || approachIndex != x.index)) clearApproach();
@@ -652,7 +742,10 @@ final class CpTurns {
             approachIndex = x.index;
             Dipo.approach(true, CpGuidance.bar(u.distNext, CpGuidance.window(x.type)));
         }
-        cluster.tbtInfo(stock == null ? icon : stock[0], 0, stock == null ? 0f : stock[1], dist, 0, 0, unit, 0, 0);
+        int sides = 0;
+        if (stock != null && sideStreets && stock[0] == 13)
+            sides = CpJunctions.sideStreets(x.type, x.junction, x.hasExit, x.exit, x.angles);
+        cluster.tbtInfo(stock == null ? icon : stock[0], sides, stock == null ? 0f : stock[1], dist, 0, 0, unit, 0, 0);
         clusterTurn = true;
         updateJunction(id, u);
         sendHud(icon, id, u);
@@ -660,6 +753,21 @@ final class CpTurns {
         sendLaneDist(dist, unit);
         sendTrip(u);
         sendAhead(id, u);
+    }
+
+    /**
+     * The current maneuver has no icon: if the main display still shows another maneuver of
+     * this component, clear it and the HUD (once). The same maneuver losing its icon keeps
+     * what it showed.
+     */
+    void clearShown(int id, int index, int type) {
+        if (shownId != id || (shownIndex == index && shownType == type)) return;
+        Dipo.log("CarPlay: maneuver type " + type + " has no icon, clearing the previous turn");
+        shownId = -1;
+        shownIndex = -1;
+        shownType = -1;
+        cluster.tbtInfo(0, 0, 0f, 0f, -1, 0, 0, 0, -1);
+        hudBlank();
     }
 
     /** a guidance session has sent its initial junction clear */
@@ -683,7 +791,7 @@ final class CpTurns {
         if (u.distNext == 0 && junctionComponent != null && junctionComponent == component
                 && junctionIndex == current.index) return;
         Maneuver next = list.length > 1 ? known.get(list[1]) : null;
-        CpLaneDecoder.Info lanes = u.lanesShown ? laneInfos.get(laneKey(component, u.laneIndex)) : null;
+        CpLaneDecoder.Info lanes = laneFor(component, u);
         int[] selected = CpJunctions.select(current, next, lanes);
         if (selected == null) { clearJunction(); return; }
         // The phone re-indexes the same maneuver on the way; the same picture stays up.
@@ -835,6 +943,7 @@ final class CpTurns {
             case 3: return 65;
             case 4: case 18: return side == 0 ? 72 : 73;
             case 5: case 9: return 172;
+            case 8: return (side == 0 || side == 1) ? (CpGuidance.exitSide(side, exit) > 0 ? 81 : 82) : NO_ICON;
             case 6: return side == 0 ? 96 : 97;   // enter a roundabout
             case 10: case 12: return 112;
             case 15: return 176;
@@ -919,6 +1028,8 @@ final class CpTurns {
             case 5:
             case 9:
                 return side == 0 && junction == 0 && exit == 0 ? 172 : 0;
+            case 8:   // off ramp with no side: the side traffic keeps to (3.0's exitSide)
+                return (side == 0 || side == 1) && junction == 0 ? (CpGuidance.exitSide(side, exit) > 0 ? 81 : 82) : 0;
             case 12: {   // arrive; state 2 (arrived): 3
                 int i = side == 0 && junction == 0 ? 112 : 0;
                 return state == 2 ? 3 : i;
@@ -1379,6 +1490,7 @@ final class CpTurns {
     /** one maneuver (DiPO e/v) */
     static final class Maneuver {
         int index, type, distance, distUnits, side, junction, exit, linkedLane;
+        boolean hasLinkedLane;
         String description, afterRoad, distStr;
         int[] angles;
         boolean hasExit, hasSide;
@@ -1404,6 +1516,7 @@ final class CpTurns {
             hasExit = false;
             hasSide = false;
             linkedLane = 0;
+            hasLinkedLane = false;
         }
 
         /** as DiPO, the exit angle resets with every update (it's only kept if this one carries it) */
@@ -1436,7 +1549,7 @@ final class CpTurns {
                     }
                     case 5: {
                         int[] v = it.getItemIntArray();
-                        if (item == 12 && v != null && v.length > 0) linkedLane = v[0];
+                        if (item == 12 && v != null && v.length > 0) { linkedLane = v[0]; hasLinkedLane = true; }
                         break;
                     }
                     case 6: {

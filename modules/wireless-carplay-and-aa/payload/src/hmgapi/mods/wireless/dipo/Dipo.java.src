@@ -165,6 +165,8 @@ public final class Dipo {
                 restartRouteGuidance();
             }
         });
+        turns.standardTurns = mod.settingBoolean("tbt_standard", true);
+        turns.sideStreets = mod.settingBoolean("tbt_side_streets", false);
         rg = new RgListener();
         turnsHandler.postDelayed(new Runnable() {
             @Override

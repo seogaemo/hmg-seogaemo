@@ -108,4 +108,47 @@ final class CpJunctions {
         for (String word : words) if (text.indexOf(word) >= 0) return true;
         return false;
     }
+    /**
+     * The side streets (updateTBTInfo's 16-bit sideStreet) for a TURN at an intersection, from
+     * the iPhone's junction: one bit per road leaving it, the exit included, as the car's own
+     * navigation sets them (a Korean 4-way crossroad is 0x811: ahead, right, left). 0 (no roads
+     * drawn) unless every part is there and agrees: an intersection (junction 0), an exit angle
+     * this update carried on the maneuver's side (|exit| <= 22 going straight), and junction
+     * angles all in -180..180. Sector algorithm after ch0iiih/HMG_Phone_Projection_TBT
+     * PhoneJunction (AGPL-3.0), adapted from BeegSchmooze/Lambda-Carplay-AA-Bridge
+     * LeafiaCpTurn (GPL-3.0).
+     */
+    static int sideStreets(int type, int junction, boolean exitSent, int exit, int[] angles) {
+        if (junction != 0 || !exitSent || angles == null || angles.length == 0 || exit < -180 || exit > 180) return 0;
+        boolean left = type == 1 || type == 20 || type == 47 || type == 49;
+        boolean right = type == 2 || type == 21 || type == 48 || type == 50;
+        if (left ? exit >= 0 : right ? exit <= 0 : type != 3 || Math.abs(exit) > 22) return 0;
+        int roads = roadBit(exit);
+        for (int a : angles) {
+            if (a < -180 || a > 180) return 0;
+            roads |= roadBit(a);
+        }
+        return roads;
+    }
+
+    /**
+     * A road's side-street bit, from its angle (degrees clockwise from straight ahead): bit 0
+     * ahead (within 12 degrees), bits 1-7 the right side and 8-14 the left in 22.5 degree
+     * sectors from 12 and 192 degrees, none for the road behind (169-192, the one we come in on).
+     */
+    static int roadBit(int angle) {
+        int cw = ((angle % 360) + 360) % 360;
+        if (cw < 12 || cw > 348) return 1;
+        int lo = 12, bit = 1;
+        for (int k = 0; k < 15; k++) {
+            int hi = lo + (k % 2 == 0 ? 22 : 23);
+            if (k != 7) {
+                if (cw >= lo && cw < hi) return 1 << bit;
+                bit++;
+            }
+            lo = hi;
+        }
+        return 0;
+    }
+
 }
