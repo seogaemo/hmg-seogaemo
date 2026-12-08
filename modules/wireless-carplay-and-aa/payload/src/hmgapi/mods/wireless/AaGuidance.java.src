@@ -44,6 +44,14 @@ final class AaGuidance {
 
     /** {DisplayType, direction}, or null to keep the projection icon. */
     static int[] stock(int ev, int side, int angle) {
+        return stock(ev, side, angle, false, -1);
+    }
+
+    /**
+     * The same, with the roundabout's direction kept from its entry (Android Auto's later EXIT
+     * carries no angle) and its travel direction: clockwise (left-hand traffic) sends 33.
+     */
+    static int[] stock(int ev, int side, int angle, boolean clockwise, int retainedDir) {
         boolean r = side == AaTurns.RIGHT, l = side == AaTurns.LEFT;
         switch (ev) {
             case AaTurns.STRAIGHT:
@@ -67,15 +75,14 @@ final class AaGuidance {
                 // lane-change exits 19 / 20 could be chosen from
                 return r ? new int[] {17, 90} : l ? new int[] {18, 270} : null;
             case AaTurns.ROUNDABOUT_EXIT: case AaTurns.ROUNDABOUT_ENTER_AND_EXIT:
-                // 32 = counter-clockwise travel (right-hand traffic) with the exit's clock position.
-                // The angle (the callback's fifth argument; stock GPM's setRoundAboutDisplayType
-                // reads it so) is travelled around the roundabout from the entry: 90 the exit on
-                // the right, 180 straight on, 270 left, 360 back (AOSP CarNavigationStatusManager,
-                // Car App Library getRoundaboutExitAngle). Stock GPM draws right-hand roundabouts
-                // only for side RIGHT; other sides and a missing angle (0 / -1) keep the icon.
-                if (ev != AaTurns.ROUNDABOUT_ENTER_AND_EXIT || !r) return null;
-                int d = roundaboutDirection(angle);
-                return d < 0 ? null : new int[] {32, d};
+                // 32 = counter-clockwise travel (right-hand traffic), 33 clockwise (left-hand
+                // traffic), with the exit's clock position. The angle (the callback's fifth
+                // argument) is travelled around the roundabout from the entry: 90 the exit on the
+                // right, 180 straight on, 270 left, 360 back. Android Auto's later EXIT usually has
+                // no angle: the direction kept from ROUNDABOUT_ENTER_AND_EXIT serves. A missing
+                // angle with nothing kept keeps the icon.
+                int d = angle >= 0 ? AaTurns.roundabout(angle, clockwise)[1] : retainedDir;
+                return d < 0 || d > 359 ? null : new int[] {clockwise ? 33 : 32, d};
             case AaTurns.DESTINATION:
                 // the stock destination arrow: 2 at 90 / 270 points at the side of the road
                 return r ? new int[] {2, 90} : l ? new int[] {2, 270} : new int[] {ARRIVED, 0};

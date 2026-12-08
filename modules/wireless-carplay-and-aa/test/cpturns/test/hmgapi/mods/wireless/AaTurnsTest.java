@@ -40,10 +40,15 @@ public final class AaTurnsTest {
         mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 90, "32 90"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 180, "32 0");
         mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 270, "32 270"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 140, "32 45");
         mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, -1, "icon");
-        mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 0, "icon"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 360, "32 180");
-        mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, U, 90, "icon"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 170, "32 45");
-        mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 200, "32 315"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 30, "32 180"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, L, 90, "icon");
-        mapping(AaTurns.ROUNDABOUT_EXIT, R, 90, "icon");
+        mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 0, "32 180"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 360, "32 180");
+        mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, U, 90, "32 90"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 170, "32 45");
+        mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 200, "32 315"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, R, 30, "32 180"); mapping(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, L, 90, "32 90");
+        // a clockwise (left-hand traffic) roundabout: type 33, the mirrored clock position
+        int[] lht = AaGuidance.stock(AaTurns.ROUNDABOUT_ENTER_AND_EXIT, L, 90, true, -1);
+        require(lht != null && lht[0] == 33 && lht[1] == 270, "left-hand roundabout: " + (lht == null ? "icon" : lht[0] + " " + lht[1]));
+        int[] held = AaGuidance.stock(AaTurns.ROUNDABOUT_EXIT, U, -1, false, 90);
+        require(held != null && held[0] == 32 && held[1] == 90, "roundabout exit keeps its direction");
+        mapping(AaTurns.ROUNDABOUT_EXIT, R, 90, "32 90");
         mapping(AaTurns.DESTINATION, R, -1, "2 90"); mapping(AaTurns.DESTINATION, L, -1, "2 270"); mapping(AaTurns.DESTINATION, U, -1, "3 0");
         mapping(AaTurns.DEPART, R, -1, "icon"); mapping(AaTurns.FERRY_BOAT, U, -1, "icon");
         require(AaGuidance.window(AaTurns.TURN) == 300 && AaGuidance.window(AaTurns.OFF_RAMP) == 600, "windows");
@@ -77,16 +82,15 @@ public final class AaTurnsTest {
         t.nextTurn("Other", L, AaTurns.TURN, -1, 0);
         require(last(c, "tbt ").startsWith("tbt 70 65535 "), "same type, new road: icon " + last(c, "tbt "));
         t.nextTurnDistance(100, 10, 100, AaTurns.METERS);
-        // rerouting: RECALC_ROUTE 10, turns held until the new route's turn
+        // rerouting: the turn stays for a moment, then RECALC_ROUTE 10 until the new route's turn
         t.status(3);
-        require("tbt 10 0 0.0 0.0 0 0 0 0 0".equals(last(c, "tbt ")), "rerouting");
+        require(!last(c, "tbt ").startsWith("tbt 10 "), "a short reroute keeps the turn");
         require("false 0".equals(ApproachBar.sent.get(ApproachBar.sent.size() - 1)), "rerouting: bar back");
+        t.skew += AaTurns.REROUTE_SHOW_MS;
+        fire(h);
+        require("tbt 10 65535 0.0 0.0 -3 0 15 0 -1".equals(last(c, "tbt ")), "rerouting after 1 s " + last(c, "tbt "));
         t.nextTurnDistance(90, 10, 90, AaTurns.METERS);
-        require(last(c, "tbt ").startsWith("tbt 10 "), "rerouting holds the turn");
-        for (int k = 1; k < AaTurns.REROUTE_HOLD - 1; k++) t.nextTurnDistance(90, 10, 90, AaTurns.METERS);
-        require(last(c, "tbt ").startsWith("tbt 10 "), "rerouting holds a few distances");
-        t.nextTurnDistance(85, 10, 85, AaTurns.METERS);
-        require("tbt 13 0 270.0 85.0 0 0 0 0 0".equals(last(c, "tbt ")), "rerouting never sticks " + last(c, "tbt "));
+        require(last(c, "tbt ").startsWith("tbt 10 "), "distances for the old turn do not replace Recalculating");
         t.status(3);
         t.nextTurn("New", R, AaTurns.OFF_RAMP, -1, 0);
         t.nextTurnDistance(500, 30, 500, AaTurns.METERS);
@@ -99,9 +103,63 @@ public final class AaTurnsTest {
         require("tbt 2 0 270.0 40.0 0 0 0 0 0".equals(last(c, "tbt ")), "destination on the left " + last(c, "tbt "));
         t.status(2);
         require("false 0".equals(ApproachBar.sent.get(ApproachBar.sent.size() - 1)), "end: bar back");
+        forms();
         lanes();
         guard();
         System.out.println("AaTurnsTest ok");
+    }
+
+    /** Turn-ahead icons, unknown/roundabout fallbacks, the HUD's UTF-16 boundary, and tbt_standard off. */
+    static void forms() {
+        require(AaTurns.aheadType(AaTurns.TURN, AaTurns.RIGHT, 0) == 67, "ahead right turn");
+        require(AaTurns.aheadType(AaTurns.TURN, AaTurns.UNSPECIFIED, 0) == 65, "ahead unknown side is straight");
+        require(AaTurns.aheadType(AaTurns.OFF_RAMP, AaTurns.RIGHT, 0) == 81, "ahead exit");
+        require(AaTurns.aheadType(AaTurns.ON_RAMP, AaTurns.UNSPECIFIED, 0) == 172, "ahead ramp no side");
+        require(AaTurns.aheadType(AaTurns.DESTINATION, AaTurns.LEFT, 0) == AaTurns.DEST_LEFT, "ahead destination icon");
+        require(AaTurns.aheadType(AaTurns.ROUNDABOUT_EXIT, AaTurns.LEFT, 90) == 195, "ahead clockwise roundabout");
+
+        Cluster c = new Cluster();
+        Handler h = new Handler();
+        AaTurns t = new AaTurns(new android.content.Context(), c, h);
+        freeze(t);
+        t.status(1);
+        t.nextTurn("Unknown", AaTurns.UNSPECIFIED, AaTurns.UNKNOWN, -1, 0);
+        require(t.displayType == 65, "unknown event is straight, not the spinner: " + t.displayType);
+        t.nextTurn("Fork", AaTurns.UNSPECIFIED, AaTurns.FORK, -1, 0);
+        require(t.displayType == 172, "fork with no side: " + t.displayType);
+        t.nextTurn("R1", AaTurns.RIGHT, AaTurns.ROUNDABOUT_ENTER_AND_EXIT, 90, 0);
+        require(t.displayType == 99 && t.direction == 90, "right-hand roundabout entry: " + t.displayType + " " + t.direction);
+        t.nextTurn("R1", AaTurns.UNSPECIFIED, AaTurns.ROUNDABOUT_EXIT, -1, 0);
+        require(t.displayType == 99 && t.direction == 90, "the exit stays inside the roundabout: " + t.displayType + " " + t.direction);
+        t.nextTurn("R2", AaTurns.LEFT, AaTurns.ROUNDABOUT_ENTER_AND_EXIT, 90, 0);
+        require(t.displayType == 195 && t.direction == 270, "left-hand roundabout entry: " + t.displayType + " " + t.direction);
+        t.nextTurn("R2", AaTurns.UNSPECIFIED, AaTurns.ROUNDABOUT_EXIT, 0, 0);
+        require(t.displayType == 195 && t.direction == 270, "left-hand exit keeps the entry: " + t.displayType + " " + t.direction);
+
+        // HUD road name: a 39-unit cut does not split an emoji's surrogate pair
+        StringBuilder name = new StringBuilder();
+        for (int k = 0; k < 38; k++) name.append('A');
+        name.append("\uD83D\uDE97");   // car
+        byte[] utf16;
+        try { utf16 = name.toString().getBytes("UTF-16LE"); } catch (Exception e) { throw new AssertionError(e); }
+        require(AaTurns.utf16Prefix(utf16, 78) == 76, "HUD name keeps whole code points: " + AaTurns.utf16Prefix(utf16, 78));
+        t.nextTurn(name.toString(), AaTurns.RIGHT, AaTurns.TURN, -1, 0);
+        String hud = last(c, "hud ");
+        require(hud != null && hud.length() <= 78 * 2 + 11, "HUD name fits the frame: " + hud);
+
+        // tbt_standard off: only the projection icons, no approach bar
+        c = new Cluster();
+        h = new Handler();
+        t = new AaTurns(new android.content.Context(), c, h);
+        freeze(t);
+        t.standardTurns = false;
+        ApproachBar.sent.clear();
+        t.status(1);
+        t.nextTurn("Road", AaTurns.RIGHT, AaTurns.TURN, -1, 0);
+        t.nextTurnDistance(100, 10, 100, AaTurns.METERS);
+        require(last(c, "tbt ").startsWith("tbt 67 65535 90.0 100.0 0 0 0 32 0"), "standard off: icon " + last(c, "tbt "));
+        require(ApproachBar.sent.isEmpty(), "standard off: no bar");
+        System.out.println("AaTurnsTest forms ok");
     }
 
     static String hex(byte[] f) {
@@ -192,6 +250,11 @@ public final class AaTurnsTest {
         // the same lanes from the phone again: no second frame beyond the refresh
         t.nextTurn("02" + "02010300" + "01030000", 0, AaTurns.EV_LANES, -1, -1);
         require(count(c, f1) == sent + 2, "same lanes ignored");
+        // only bits 0..2 of the lane byte are the route mask: a future high nibble cannot mark slots
+        t.nextTurn("01" + "f1030000", 0, AaTurns.EV_LANES, -1, -1);
+        require(frame(new int[] { 0x01, 3 }).equals(last(c, "lanes ")), "lane high nibble ignored " + last(c, "lanes "));
+        // put the original two lanes back for the rest of the sequence
+        t.nextTurn("02" + "02010300" + "01030000", 0, AaTurns.EV_LANES, -1, -1);
         // distance changes reach the box
         t.nextTurnDistance(650, 40, 650, AaTurns.METERS);
         require("remain 650 0 0 0".equals(last(c, "remain ")), "lane distance follows " + last(c, "remain "));
@@ -364,7 +427,11 @@ public final class AaTurnsTest {
         n = tbts(c);
         t.skew += 3000;
         fire(h);
-        require(tbts(c) == n, "no resend while rerouting");
+        require(tbts(c) == n + 1 && last(c, "tbt ").startsWith("tbt 10 "), "recalculating shown once " + last(c, "tbt "));
+        int shown = tbts(c);
+        t.skew += 3000;
+        fire(h);
+        require(tbts(c) == shown, "the turn is not resent over Recalculating");
         // before any turn was sent, nothing is resent
         c = new Cluster();
         h = new Handler();

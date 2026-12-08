@@ -445,6 +445,25 @@ sg_print "boot-five" > "$T/root/proc/sys/kernel/random/boot_id"
 run action tbt_reset && grep -q 'records reset' "$T/output" || fail action-tbt-reset
 run tbt-reset && grep -q 'records reset' "$T/output" || fail verb-tbt-reset
 run action other && fail unknown-action-accepted
+# Settings: the standard turn format is refused while turn-by-turn is off; the dispatcher's
+# setting-ok contract is 3 args and read-only.
+mkdir -p "$DATA/settings/wireless-carplay-and-aa"
+sg_write off > "$DATA/settings/wireless-carplay-and-aa/tbt"
+run setting-ok tbt_standard on && fail standard-with-tbt-off-accepted
+grep -q '^state=conflict$' "$T/output" || fail standard-with-tbt-off-state
+sg_write on > "$DATA/settings/wireless-carplay-and-aa/tbt"
+run setting-ok tbt_standard on || fail standard-with-tbt-on
+sg_write off > "$DATA/settings/wireless-carplay-and-aa/tbt_standard"
+run setting-ok tbt_side_streets on && fail side-streets-without-standard-accepted
+grep -q '^state=conflict$' "$T/output" || fail side-streets-without-standard-state
+sg_write on > "$DATA/settings/wireless-carplay-and-aa/tbt_standard"
+run setting-ok tbt_side_streets on || fail side-streets-with-standard
+sg_write on > "$DATA/settings/wireless-carplay-and-aa/tbt_side_streets"
+run setting-ok tbt_standard off && fail standard-off-with-side-streets-accepted
+grep -q '^state=conflict$' "$T/output" || fail standard-off-with-side-streets-state
+run setting-ok tbt maybe && fail unknown-setting-value-accepted
+run setting-ok unknown on && fail unknown-setting-key-accepted
+rm -rf "$DATA/settings"
 # A guard sweep that cannot finish blocks a fresh apply before anything is written.
 touch "$T/state/guard-sweep-fails"
 run apply && fail sweep-failure-accepted
@@ -460,6 +479,7 @@ sh "$HERE/test/projectionswitch/run.sh"
 sh "$HERE/test/callstate/run.sh"
 sh "$HERE/test/callkey/run.sh"
 sh "$HERE/test/projectionmenu/run.sh"
+sh "$HERE/test/aareconnect/run.sh"
 python3 "$HERE/test/trapoverlay/test.py"
 python3 "$HERE/test/aautf8/test.py"
 python3 "$HERE/test/aalanes/test.py"
