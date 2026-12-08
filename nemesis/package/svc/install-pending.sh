@@ -1,6 +1,9 @@
 #!/system/bin/sh
 # Completes only a request published by USB postinstall. Never installs on absence alone.
 umask 077
+base=${0%/*}
+base=${base%/svc}
+. "$base/lib/lock.sh"
 state=${SG_DATA_ROOT:-/data/nemesis/backup/hmg-seogaemo}
 job=$state/app-install
 [ -f "$job/pending" ] || exit 0
@@ -23,7 +26,7 @@ fi
 echo "$$ $boot_id" > "$worker/pid" || exit 1
 operation=
 cleanup() {
-    if [ -n "$operation" ] && [ "$(cat "$operation/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$operation"; fi
+    if [ -n "$operation" ]; then sg_lock_release "$operation"; fi
     [ "$(cat "$worker/pid" 2>/dev/null)" != "$$ $boot_id" ] || rm -rf "$worker"
 }
 trap cleanup EXIT
@@ -57,17 +60,8 @@ case "$attempts" in ''|*[!0-9]*) exit 1;; esac
 while [ "$attempts" -lt 4 ] && active; do
     # Serialize with module/restore operations; a busy lock keeps this request.
     lock=$state/operation.lock
-    n=0
-    while ! mkdir "$lock" 2>/dev/null; do
-        holder=$(cat "$lock/pid" 2>/dev/null)
-        case "$holder" in ''|*[!0-9]*) ;; *)
-            if ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lock"; continue; fi;;
-        esac
-        n=$((n + 1)); [ "$n" -lt 10 ] || exit 1
-        sleep 1
-    done
+    sg_lock_acquire "$lock" 10 || exit 1
     operation=$lock
-    echo "$$" > "$lock/pid" || exit 1
     active || exit 0
     # Reread reservations under the shared lock even after stale-worker recovery.
     attempt_boot=; attempts=0

@@ -47,8 +47,9 @@ def run():
             assert '"/data/nemesis/apps/hmg-seogaemo/bin/nemesis-client"' in java
         entries = set(package.namelist())
         required = {"NEMESIS.data", "app/hmg-seogaemo.apk", "bin/hmg-seogaemo-root", "bin/install-apk.sh",
-                    "bin/open.sh", "svc/install-pending.sh", "scripts/postinstall.sh", "scripts/preuninstall.sh",
-                    "svc/reconcile.sh", "svc/watcher.sh", "lib/common.sh", "modules.list", "modules.graph",
+                    "bin/open.sh", "svc/install-pending.sh", "scripts/preinstall.sh", "scripts/postinstall.sh",
+                    "scripts/preuninstall.sh", "svc/reconcile.sh", "svc/watcher.sh", "lib/common.sh", "lib/lock.sh",
+                    "modules.list", "modules.graph",
                     "core/stock.sh", "lib/stock.sh", "core/uninstall-detached.sh", "core/foreign.sh",
                     "core/map/hmg-seogaemo-mapper.jar", "core/hmg-seogaemo-map.sh", "hookpoints/framework.json",
                     "hookpoints.required/wireless-carplay-and-aa",
@@ -83,7 +84,7 @@ def run():
             assert package.read(f"maps/hyundai/ioniq5/kor/260902/{map_name}") == source.read_bytes()
         preuninstall = package.read("scripts/preuninstall.sh").decode()
         assert "id=hmg-seogaemo" in preuninstall
-        assert "/data/local/tmp/nemesis/stage/hmg-seogaemo/NEMESIS.data" in preuninstall
+        assert "/data/local/tmp/nemesis/stage" in preuninstall
         for script_name in ("core/update.sh", "core/hmg-seogaemo-map.sh", "svc/reconcile.sh", "svc/watcher.sh"):
             body = package.read(script_name).decode()
             assert not re.search(r"\b(?:printf|awk|sed|tail|head|cut|tr|wc|sort|uniq|xargs|find|stat|sha256sum|sha1sum|tar|unzip|busybox|toybox)\b", body), script_name
@@ -106,11 +107,68 @@ def run():
         usb_meta = descriptor(usb.read("NEMESIS.data"))
         assert dict(usb_meta["nemesis"]) == {"version": "1.0", "type": "execute", "path": "install.sh"}
         meta = descriptor(package.read("NEMESIS.data"))
+        changelog = "NEMESIS 1.17 support and a LivePatch-safe app hook chain."
         assert dict(meta["nemesis"]) == {
-            "version": "1.1", "id": "hmg-seogaemo", "name": "HMG-Seogaemo", "type": "application,service",
+            "version": "1.2", "id": "hmg-seogaemo", "name": "HMG-Seogaemo", "type": "application,service",
             "package-version": version, "short-desc": '"Built-in controls for the Gen5W head unit."',
-            "os": "any", "models": "any", "postinstall": "scripts/postinstall.sh",
+            "changelog": f'"{changelog}"', "os": "any", "models": "any",
+            "preinstall": "scripts/preinstall.sh", "postinstall": "scripts/postinstall.sh",
             "preuninstall": "scripts/preuninstall.sh"}
+        # NEMESIS 1.17.3 descriptor rules (meta.c): dotted numeric package-version, 64-character
+        # one-line fields, an optional in-package favicon, and no version newer than it reads.
+        def dotted(value):
+            return bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value))
+        assert dotted(meta["nemesis"]["version"]) and int(meta["nemesis"]["version"].split(".")[0]) <= 1
+        assert (meta["nemesis"]["version"].split(".") + ["0"])[1] <= "3"
+        assert dotted(meta["nemesis"]["package-version"])
+        assert 0 < len(changelog) <= 64 and len(meta["nemesis"]["short-desc"].strip('"')) <= 64
+        assert "favicon" not in meta["nemesis"] or (
+            not meta["nemesis"]["favicon"].startswith("/") and ".." not in meta["nemesis"]["favicon"]
+            and meta["nemesis"]["favicon"] in entries)
+        preinstall = package.read("scripts/preinstall.sh").decode()
+        with tempfile.TemporaryDirectory() as chain_temp:
+            target = Path(chain_temp)
+            binary = target / "system/bin/app_process"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n# NEMESIS LivePatch: apply patches before the zygote starts.\n"
+                              'exec /system/bin/app_process.real "$@"\n')
+            hook = target / "preinstall.sh"
+            hook.write_text(host_shell_script(preinstall))
+            env = car_env(dict(os.environ, SG_TARGET_ROOT=str(target)))
+            half = subprocess.run([SHELL, str(hook)], env=env, capture_output=True, text=True)
+            assert half.returncode != 0 and "app_process.real is missing" in half.stderr, half.stderr
+            (target / "system/bin/app_process.real").write_bytes(b"stock")
+            ok = subprocess.run([SHELL, str(hook)], env=env, capture_output=True, text=True)
+            assert ok.returncode == 0, ok.stderr
+            binary.write_bytes(b"\x7fELF stock")
+            ok = subprocess.run([SHELL, str(hook)], env=env, capture_output=True, text=True)
+            assert ok.returncode == 0, ok.stderr
+        # Queue jobs exec `nemesis install --update` / `nemesis uninstall` themselves; the old
+        # hook must still tell an update from a real removal by its parent's argv.
+        with tempfile.TemporaryDirectory() as hook_temp:
+            hook_root = Path(hook_temp)
+            (hook_root / "scripts").mkdir()
+            (hook_root / "core").mkdir()
+            (hook_root / "proc" / str(os.getpid())).mkdir(parents=True)
+            pre = hook_root / "scripts/preuninstall.sh"
+            pre.write_text(host_shell_script(preuninstall))
+            (hook_root / "core/stock.sh").write_text("echo restore >> \"$HOOK_CALLS\"\n")
+            stage = hook_root / "stage/hmg-seogaemo"
+            stage.mkdir(parents=True)
+            calls = hook_root / "calls"
+            hook_env = car_env(dict(os.environ, SG_PROC_ROOT=str(hook_root / "proc"),
+                                    SG_NEMESIS_STAGE=str(hook_root / "stage"),
+                                    SG_DATA_ROOT=str(hook_root / "state"), HOOK_CALLS=str(calls)))
+            (hook_root / "state").mkdir()
+            (hook_root / "proc" / str(os.getpid()) / "cmdline").write_bytes(
+                b"nemesis\0install\0--update\0/storage/usb0/packages/hmg-seogaemo.zip\0")
+            (stage / "NEMESIS.data").write_text("id=hmg-seogaemo\n")
+            kept = subprocess.run([SHELL, str(pre)], env=hook_env, capture_output=True, text=True)
+            assert kept.returncode == 0 and "retaining APK" in kept.stdout and not calls.exists(), kept
+            (hook_root / "proc" / str(os.getpid()) / "cmdline").write_bytes(
+                b"nemesis\0uninstall\0hmg-seogaemo\0")
+            removed = subprocess.run([SHELL, str(pre)], env=hook_env, capture_output=True, text=True)
+            assert removed.returncode == 0 and calls.read_text() == "restore\n", removed
         assert dict(meta["app.0"]) == {"kind": "sh", "path": "bin/open.sh", "uid": "root"}
         assert dict(meta["service.0"]) == {"name": "reconcile", "kind": "sh", "path": "svc/reconcile.sh", "uid": "root", "mode": "background"}
         assert dict(meta["service.1"]) == {"name": "watcher", "kind": "sh", "path": "svc/watcher.sh", "uid": "root", "mode": "restart"}
@@ -342,6 +400,7 @@ def run():
             (package_root / "core").mkdir(parents=True)
             (package_root / "lib").mkdir()
             (package_root / "lib/common.sh").write_bytes(package.read("lib/common.sh"))
+            (package_root / "lib/lock.sh").write_bytes(package.read("lib/lock.sh"))
             (package_root / "bin").mkdir()
             (package_root / "app").mkdir()
             (package_root / "app/hmg-seogaemo.apk").write_bytes(b"old apk")

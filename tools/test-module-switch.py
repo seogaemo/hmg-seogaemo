@@ -150,6 +150,7 @@ with tempfile.TemporaryDirectory(prefix='hmg-seogaemo-switch-') as folder:
     (base / 'state/stock/paused').write_text('failed stock restore')
     copy_shell_script(args.dispatcher, base / 'bin/hmg-seogaemo-root')
     copy_shell_script(ROOT / 'nemesis/package/lib/common.sh', base / 'lib/common.sh')
+    copy_shell_script(ROOT / 'nemesis/package/lib/lock.sh', base / 'lib/lock.sh')
     (base / 'modules.list').write_text('wifi\nwireless-carplay-and-aa\n')
     (base / 'modules.graph').write_text(
         'wifi\tdepends=\texcludes=wireless-carplay-and-aa\n'

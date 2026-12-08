@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix="hmg-seogaemo-diagnostics-") as director
     for path in (base / "lib", base / "bin", data, out):
         path.mkdir(parents=True)
     copy_shell_script(ROOT / "nemesis/package/lib/common.sh", base / "lib/common.sh")
+    copy_shell_script(ROOT / "nemesis/package/lib/lock.sh", base / "lib/lock.sh")
     copy_shell_script(ROOT / "nemesis/package/lib/diagnostics.sh", base / "lib/diagnostics.sh")
     (base / "modules.list").write_text("demo\n")
     # "map status" leaves a grandchild holding the probe output and never exits.

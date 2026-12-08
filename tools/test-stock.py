@@ -487,8 +487,10 @@ def swap_fixture(folder):
     extras = [target / 'system/bin/app_process.hmg-seogaemo-stock',
               target / 'system/lib/libhmg_seogaemo_wireless_hook.so',
               target / 'system/framework/hmg-seogaemo-wireless-hook.jar']
+    declared = [process, target / 'system/bin/app_process.real',
+                target / 'system/bin/hmg-seogaemo-app_process', *extras]
     (car.base / f'modules/{module}.properties').write_text(
-        'owns_files=' + ','.join(map(str, [process, *extras])) + ',/system/bin/app_process\n' +
+        'owns_files=' + ','.join(map(str, declared)) + ',/system/bin/app_process\n' +
         f'known_stock.1=NEEV.KOR.*.260902:/system/bin/app_process:{md5}\n')
     (car.base / f'modules/{module}.sh').write_text(host_shell_script(
         (ROOT / f'modules/{module}/module.sh').read_text()))
